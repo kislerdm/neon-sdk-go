@@ -1635,6 +1635,9 @@ func (c Client) RevokeCredential(projectID string, branchID string, tokenID stri
 // A credential issued before secret retrieval was supported has no
 // recoverable secret and returns 409 — rotate it to obtain one.
 //
+// A credential whose AI Gateway policy is managed by Neon can't be
+// revealed and returns 403 with code `AIGW_CREDENTIAL_NEON_MANAGED`.
+//
 // **Note**: This endpoint is currently in Beta.
 func (c Client) RevealCredential(projectID string, branchID string, tokenID string) (CredentialSecret, error) {
 	var v CredentialSecret
@@ -1673,6 +1676,9 @@ func (c Client) RevealCredential(projectID string, branchID string, tokenID stri
 // including the platform-internal `function` and `system` credentials —
 // is reported as not found, indistinguishable from an unknown
 // `token_id`.
+//
+// A credential whose AI Gateway policy is managed by Neon can't be
+// rotated and returns 403 with code `AIGW_CREDENTIAL_NEON_MANAGED`.
 //
 // **Note**: This endpoint is currently in Beta.
 func (c Client) RotateCredential(projectID string, branchID string, tokenID string) (RotateCredentialResponse, error) {
@@ -4902,7 +4908,9 @@ type NeonAuthDeleteDomainFromRedirectURIWhitelistRequest struct {
 type NeonAuthEmailAndPasswordConfig struct {
 	// AutoSignInAfterVerification Whether users are automatically signed in after verifying their email
 	AutoSignInAfterVerification bool `json:"auto_sign_in_after_verification"`
-	// DisableSignUp Whether to disable new user sign ups
+	// DisableSignUp Whether to disable new user sign ups. When true, email and password sign-up is rejected, and an email OTP sign-in
+	// for an email with no account returns the same response as for a known account but sends no OTP, so the
+	// subsequent verification fails with `INVALID_OTP`. Existing users are unaffected.
 	DisableSignUp bool `json:"disable_sign_up"`
 	// EmailVerificationMethod Controls how email addresses are verified during sign-up or sign-in.
 	// - `link`: sends a verification link to the user's email address
@@ -4922,7 +4930,9 @@ type NeonAuthEmailAndPasswordConfig struct {
 type NeonAuthEmailAndPasswordConfigUpdate struct {
 	// AutoSignInAfterVerification Whether users are automatically signed in after verifying their email
 	AutoSignInAfterVerification *bool `json:"auto_sign_in_after_verification,omitempty"`
-	// DisableSignUp Whether to disable new user sign ups. When omitted, the current setting is not changed.
+	// DisableSignUp Whether to disable new user sign ups. When true, email and password sign-up is rejected, and an email OTP sign-in
+	// for an email with no account returns the same response as for a known account but sends no OTP, so the
+	// subsequent verification fails with `INVALID_OTP`. Existing users are unaffected. When omitted, the current setting is not changed.
 	DisableSignUp *bool `json:"disable_sign_up,omitempty"`
 	// EmailVerificationMethod Email verification method. `link`: sends a verification link. `otp`: sends a one-time password.
 	EmailVerificationMethod *NeonAuthEmailVerificationMethod `json:"email_verification_method,omitempty"`
@@ -5623,14 +5633,31 @@ type NeonAuthUpdateOAuthProviderRequest struct {
 	// MicrosoftTenantID The tenant ID scoping the Microsoft OAuth provider. Supply this field when the provider type is microsoft; it has no effect for other provider types.
 	MicrosoftTenantID *string `json:"microsoft_tenant_id,omitempty"`
 }
+
+// NeonAuthWebhookConfig Webhook configuration for Neon Auth. Each delivery is an HTTPS POST carrying the headers
+// `Neon-Better-Auth-Signature`, `Neon-Better-Auth-Signature-Kid`, `Neon-Better-Auth-Timestamp`,
+// `Neon-Better-Auth-Event-Type`, `Neon-Better-Auth-Event-Id` and `Neon-Better-Auth-Delivery-Attempt`.
+// The `X-Neon-*` headers (`X-Neon-Signature`, `X-Neon-Signature-Kid`, and so on) carry identical values and are deprecated.
+// The signature is an Ed25519 (`EdDSA`) detached JWS (`<header>..<signature>`) over `<timestamp>.<base64url(body)>`,
+// where `<timestamp>` is the `Neon-Better-Auth-Timestamp` value (Unix milliseconds) and `body` is the raw request body.
+// Verify it with the key whose `kid` matches `Neon-Better-Auth-Signature-Kid` from `<auth base URL>/.well-known/jwks.json`.
 type NeonAuthWebhookConfig struct {
 	// Enabled Whether the webhook is active.
 	Enabled bool `json:"enabled"`
 	// EnabledEvents Event types that trigger this webhook. Covers user lifecycle, email/OTP delivery, organization invitations, and phone verification events; see the enum for exact values.
+	//
+	// `send.otp` fires whenever an email OTP is sent and, when the phone number plugin is enabled, whenever a phone OTP is sent (`delivery_preference: "sms"`).
+	// It also fires for a first-time email OTP sign-in where no user exists yet: the payload's `user` then contains only `email` (lowercased)
+	// and `event_data.user_exists` is `false`. For an existing user, `user` carries the full user object and `user_exists` is `true`.
+	// A failed `send.otp` delivery for an email OTP is logged and the sign-in request still returns 200, so the response does not reveal whether an account exists.
 	EnabledEvents []NeonAuthWebhookConfigEnabledEventsItem `json:"enabled_events,omitzero"`
 	// TimeoutSeconds Maximum time, in seconds, to wait for a response from the webhook endpoint.
 	TimeoutSeconds *uint8 `json:"timeout_seconds,omitempty"`
-	// WebhookURL Destination URL that receives webhook event payloads.
+	// WebhookURL Destination URL that receives webhook event payloads. Must use `https://` and a public hostname:
+	// `localhost`, IP-address literals, hostnames that resolve to private or link-local addresses,
+	// URLs with embedded credentials, and Neon-hosted domains are rejected.
+	// The one exception under the Neon domains is a Neon Functions invocation URL
+	// (`https://br-<branch_id>-<slug>.compute.c-<N>.<region>.aws.neon.tech/...`), which is accepted.
 	WebhookURL *string `json:"webhook_url,omitempty"`
 }
 type NeonFunction struct {
@@ -5772,6 +5799,7 @@ var (
 	OperationActionMarkMigrationPrepared         = OperationAction{"mark_migration_prepared"}
 	OperationActionUpdateCatalog                 = OperationAction{"update_catalog"}
 	OperationActionEpcSync                       = OperationAction{"epc_sync"}
+	OperationActionEpcEndpointIntent             = OperationAction{"epc_endpoint_intent"}
 )
 
 func NewOperationAction(s string) (OperationAction, error) {
@@ -5812,6 +5840,7 @@ func NewOperationAction(s string) (OperationAction, error) {
 		"mark_migration_prepared":          OperationActionMarkMigrationPrepared,
 		"update_catalog":                   OperationActionUpdateCatalog,
 		"epc_sync":                         OperationActionEpcSync,
+		"epc_endpoint_intent":              OperationActionEpcEndpointIntent,
 	}
 	s = strings.TrimLeft(strings.TrimRight(s, "\""), "\"")
 	v, ok := m[s]
