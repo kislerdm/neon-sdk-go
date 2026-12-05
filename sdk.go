@@ -2911,6 +2911,10 @@ type ListOperations struct {
 	PaginationResponse
 }
 
+// ProjectBranchLogsCapacity Log read capacity is exhausted. Retrying this read request is safe.
+// Wait for the delay in Retry-After before retrying.
+type ProjectBranchLogsCapacity GeneralError
+
 // RestoredSnapshot Branch restored from snapshot and its operations.
 type RestoredSnapshot struct {
 	BranchResponse
@@ -3799,6 +3803,13 @@ type ConnectionURIsResponse struct {
 	// ConnectionURIs Connection URIs for the project. Each entry contains credentials and should be treated as sensitive.
 	ConnectionURIs []ConnectionDetails `json:"connection_uris"`
 }
+
+// ConsumptionHistoryDegradedSources Sources whose data is missing from this response because their read failed or their
+// feature flag could not be evaluated. Only `ai_gateway` is reported today; failures of
+// other sources are not listed here. When a source is listed, the absence of its metrics
+// means the read failed, not that there was no usage, so retry the request before treating
+// the usage as zero.
+type ConsumptionHistoryDegradedSources []ConsumptionHistoryDegradedSourcesItem
 type ConsumptionHistoryGranularity struct {
 	v string
 }
@@ -3850,7 +3861,8 @@ type ConsumptionHistoryPerBranchV2 struct {
 }
 type ConsumptionHistoryPerBranchV2Response struct {
 	// Branches Per-branch consumption history records returned for the requested time range.
-	Branches []ConsumptionHistoryPerBranchV2 `json:"branches"`
+	Branches        []ConsumptionHistoryPerBranchV2    `json:"branches"`
+	DegradedSources *ConsumptionHistoryDegradedSources `json:"degraded_sources,omitempty"`
 }
 type ConsumptionHistoryPerPeriod struct {
 	// Consumption Consumption metric records for the billing period.
@@ -3893,6 +3905,7 @@ type ConsumptionHistoryPerProjectV2 struct {
 	ProjectID string `json:"project_id"`
 }
 type ConsumptionHistoryPerProjectV2Response struct {
+	DegradedSources *ConsumptionHistoryDegradedSources `json:"degraded_sources,omitempty"`
 	// Projects Per-project consumption history entries for the requested time range.
 	Projects []ConsumptionHistoryPerProjectV2 `json:"projects"`
 }
@@ -7505,6 +7518,13 @@ type VPCEndpointsWithRegionResponse struct {
 	// Endpoints VPC endpoints associated with the region.
 	Endpoints []VPCEndpointWithRegion `json:"endpoints"`
 }
+type VercelResourceTokenIdentity struct {
+	AccountID      string    `json:"account_id"`
+	BranchID       string    `json:"branch_id"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	InstallationID string    `json:"installation_id"`
+	ProjectID      string    `json:"project_id"`
+}
 type SortOrderParam struct {
 	v string
 }
@@ -8122,6 +8142,43 @@ func NewBucketCreateRequestAccessLevel(s string) (BucketCreateRequestAccessLevel
 	v, ok := m[s]
 	if !ok {
 		return BucketCreateRequestAccessLevel{}, fmt.Errorf("unknown value: %v", s)
+	}
+	return v, nil
+}
+
+type ConsumptionHistoryDegradedSourcesItem struct {
+	v string
+}
+
+func (v ConsumptionHistoryDegradedSourcesItem) String() string {
+	return v.v
+}
+
+func (v *ConsumptionHistoryDegradedSourcesItem) UnmarshalText(data []byte) error {
+	o, err := NewConsumptionHistoryDegradedSourcesItem(string(data))
+	if err != nil {
+		return err
+	}
+	*v = o
+	return nil
+}
+
+func (v ConsumptionHistoryDegradedSourcesItem) MarshalText() ([]byte, error) {
+	return []byte(v.v), nil
+}
+
+var (
+	ConsumptionHistoryDegradedSourcesItemAiGateway = ConsumptionHistoryDegradedSourcesItem{"ai_gateway"}
+)
+
+func NewConsumptionHistoryDegradedSourcesItem(s string) (ConsumptionHistoryDegradedSourcesItem, error) {
+	m := map[string]ConsumptionHistoryDegradedSourcesItem{
+		"ai_gateway": ConsumptionHistoryDegradedSourcesItemAiGateway,
+	}
+	s = strings.TrimLeft(strings.TrimRight(s, "\""), "\"")
+	v, ok := m[s]
+	if !ok {
+		return ConsumptionHistoryDegradedSourcesItem{}, fmt.Errorf("unknown value: %v", s)
 	}
 	return v, nil
 }
