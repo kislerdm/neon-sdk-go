@@ -287,7 +287,7 @@ func (c Client) GetConsumptionHistoryPerProject(cursor *string, limit *uint8, pr
 //
 // Consumption metrics within each branch are returned in ascending time order (oldest first).
 // This request does not wake project computes.
-func (c Client) GetConsumptionHistoryPerBranchV2(cursor *string, limit *uint16, projectIDs []string, branchIDs []string, from time.Time, to time.Time, granularity ConsumptionHistoryGranularity, orgID string, metrics ConsumptionHistoryQueryMetrics) (GetConsumptionHistoryPerBranchV2RespObj, error) {
+func (c Client) GetConsumptionHistoryPerBranchV2(cursor *string, limit *uint16, projectIDs []string, branchIDs []string, from time.Time, to time.Time, granularity ConsumptionHistoryGranularity, orgID string, metrics ConsumptionHistoryQueryMetrics, groupBy *ConsumptionHistoryGroupBy) (GetConsumptionHistoryPerBranchV2RespObj, error) {
 	var (
 		queryElements []string
 		query         string
@@ -305,6 +305,9 @@ func (c Client) GetConsumptionHistoryPerBranchV2(cursor *string, limit *uint16, 
 	queryElements = append(queryElements, "granularity="+fmt.Sprintf("%v", granularity))
 	queryElements = append(queryElements, "org_id="+orgID)
 	queryElements = append(queryElements, "metrics="+fmt.Sprintf("%v", metrics))
+	if groupBy != nil {
+		queryElements = append(queryElements, "group_by="+fmt.Sprintf("%v", *groupBy))
+	}
 	if len(queryElements) > 0 {
 		query = "?" + strings.Join(queryElements, "&")
 	}
@@ -334,7 +337,7 @@ func (c Client) GetConsumptionHistoryPerBranchV2(cursor *string, limit *uint16, 
 //
 // Consumption metrics within each project are returned in ascending time order (oldest first).
 // This request does not wake project computes.
-func (c Client) GetConsumptionHistoryPerProjectV2(cursor *string, limit *uint8, projectIDs []string, from time.Time, to time.Time, granularity ConsumptionHistoryGranularity, orgID string, metrics ConsumptionHistoryQueryMetrics) (GetConsumptionHistoryPerProjectV2RespObj, error) {
+func (c Client) GetConsumptionHistoryPerProjectV2(cursor *string, limit *uint8, projectIDs []string, from time.Time, to time.Time, granularity ConsumptionHistoryGranularity, orgID string, metrics ConsumptionHistoryQueryMetrics, groupBy *ConsumptionHistoryGroupBy) (GetConsumptionHistoryPerProjectV2RespObj, error) {
 	var (
 		queryElements []string
 		query         string
@@ -351,6 +354,9 @@ func (c Client) GetConsumptionHistoryPerProjectV2(cursor *string, limit *uint8, 
 	queryElements = append(queryElements, "granularity="+fmt.Sprintf("%v", granularity))
 	queryElements = append(queryElements, "org_id="+orgID)
 	queryElements = append(queryElements, "metrics="+fmt.Sprintf("%v", metrics))
+	if groupBy != nil {
+		queryElements = append(queryElements, "group_by="+fmt.Sprintf("%v", *groupBy))
+	}
 	if len(queryElements) > 0 {
 		query = "?" + strings.Join(queryElements, "&")
 	}
@@ -3851,6 +3857,45 @@ func NewConsumptionHistoryGranularity(s string) (ConsumptionHistoryGranularity, 
 	return v, nil
 }
 
+// ConsumptionHistoryGroupBy Dimension to split AI Gateway metrics by. `model` returns one value per model.
+// Only available to organizations that have it enabled.
+type ConsumptionHistoryGroupBy struct {
+	v string
+}
+
+func (v ConsumptionHistoryGroupBy) String() string {
+	return v.v
+}
+
+func (v *ConsumptionHistoryGroupBy) UnmarshalText(data []byte) error {
+	o, err := NewConsumptionHistoryGroupBy(string(data))
+	if err != nil {
+		return err
+	}
+	*v = o
+	return nil
+}
+
+func (v ConsumptionHistoryGroupBy) MarshalText() ([]byte, error) {
+	return []byte(v.v), nil
+}
+
+var (
+	ConsumptionHistoryGroupByModel = ConsumptionHistoryGroupBy{"model"}
+)
+
+func NewConsumptionHistoryGroupBy(s string) (ConsumptionHistoryGroupBy, error) {
+	m := map[string]ConsumptionHistoryGroupBy{
+		"model": ConsumptionHistoryGroupByModel,
+	}
+	s = strings.TrimLeft(strings.TrimRight(s, "\""), "\"")
+	v, ok := m[s]
+	if !ok {
+		return ConsumptionHistoryGroupBy{}, fmt.Errorf("unknown value: %v", s)
+	}
+	return v, nil
+}
+
 type ConsumptionHistoryPerBranchV2 struct {
 	// BranchID The Neon branch ID. Returned as `id` from `GET /projects/{project_id}/branches`.
 	BranchID string `json:"branch_id"`
@@ -3943,6 +3988,10 @@ type ConsumptionHistoryQueryMetrics []string
 type ConsumptionMetricValue struct {
 	// MetricName Name of the consumption metric, such as compute_time or data_storage_bytes_hour.
 	MetricName string `json:"metric_name"`
+	// Model AI Gateway model the value belongs to, as the model's short id listed by
+	// `/v1/models` (for example `claude-opus-4-8`). Present only when the request sets
+	// `group_by=model`. Usage that has no model name is reported as `unknown`.
+	Model *string `json:"model,omitempty"`
 	// Value Measured quantity for the metric named by `metric_name`.
 	Value int `json:"value"`
 }
