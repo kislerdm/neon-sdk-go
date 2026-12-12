@@ -2086,9 +2086,14 @@ func (c Client) ListProjectBranchLogFieldValues(projectID string, branchID strin
 // at the current time when `end_time` is omitted — or as an explicit
 // `start_time`. Supplying both is rejected.
 //
-// A single response holds at most 1,000 records. When `is_truncated` is
-// `true`, pass the returned `next_cursor` back as `cursor` to fetch the
-// next page, repeating the time range and every filter unchanged.
+// A response can exceed the requested `limit` to keep a timestamp group
+// whole, up to a maximum of 2,000 records. When `next_cursor` is present,
+// pass it back as `cursor` to fetch the next page, repeating the time range
+// and every filter unchanged. A truncated response can have no
+// `next_cursor` when a timestamp group exceeds 2,000 records or a read
+// budget. That cursor sequence then cannot resume the remaining group or
+// later records. A smaller page or time window cannot split records at
+// the same timestamp.
 //
 // If no time range is supplied, the query covers the previous hour. The
 // maximum supported time range is seven days. `end_time` is exclusive.
@@ -4299,7 +4304,7 @@ type DataAPISettings struct {
 	DbSchemas []string `json:"db_schemas,omitzero"`
 	// JwtCacheMaxLifetime Maximum lifetime of the Data API's JWT cache, in seconds.
 	JwtCacheMaxLifetime *int `json:"jwt_cache_max_lifetime,omitempty"`
-	// JwtRoleClaimKey JWT claim key to use for role extraction
+	// JwtRoleClaimKey JSON path to the JWT claim that holds the database role: `$` followed by `.name`, `["key"]` or `[n]` segments, such as `$.role` or `$.user.role`.
 	JwtRoleClaimKey *string `json:"jwt_role_claim_key,omitempty"`
 	// OpenapiMode OpenAPI specification mode (ignore-privileges, disabled)
 	OpenapiMode *string `json:"openapi_mode,omitempty"`
@@ -4557,8 +4562,14 @@ type FunctionDeployRequest struct {
 	// `environment` union), never the values. Setting a value here for a
 	// name that is currently config moves it to the secret set. A name
 	// given in both `environment` and `config` is rejected (400).
-	Environment *string                       `json:"environment,omitempty"`
-	Runtime     *FunctionDeployRequestRuntime `json:"runtime,omitempty"`
+	Environment *string `json:"environment,omitempty"`
+	// Runtime The function's runtime. Without it, a new function runs on
+	// `nodejs24` and an existing one keeps its runtime; a function's
+	// runtime never changes, so naming a different one is refused.
+	// `python314` runs a Python ASGI app from a bundle the Neon CLI
+	// builds. It is available only to accounts it is enabled for;
+	// others get HTTP 403.
+	Runtime *FunctionDeployRequestRuntime `json:"runtime,omitempty"`
 	// Zip Optional ZIP archive of the function source code. Omit to reuse the
 	// latest successful deployment's bundle (a config-only change).
 	// Required for the first deployment of a function.
@@ -6316,7 +6327,9 @@ type ProjectBranchLogFieldsResponse struct {
 	Fields []string `json:"fields"`
 }
 type ProjectBranchLogRecord struct {
-	// Attributes Customer-defined OpenTelemetry log and resource attributes.
+	// Attributes Original OpenTelemetry log and resource attributes when available
+	// from the backend, preserving their keys and JSON types. Empty when
+	// no attributes are available.
 	Attributes map[string]any `json:"attributes"`
 	// EntityID The Neon identifier of the service instance that emitted the record.
 	EntityID *string `json:"entity_id,omitempty"`
@@ -6331,7 +6344,7 @@ type ProjectBranchLogRecord struct {
 	ScopeName *string `json:"scope_name,omitempty"`
 	// ServiceName The OpenTelemetry `service.name` resource attribute.
 	ServiceName *string `json:"service_name,omitempty"`
-	// SeverityNumber The numeric OpenTelemetry severity.
+	// SeverityNumber The numeric OpenTelemetry severity, when valid and available from the backend.
 	SeverityNumber *uint8 `json:"severity_number,omitempty"`
 	// SeverityText The original OpenTelemetry severity text.
 	SeverityText *string                 `json:"severity_text,omitempty"`
@@ -6443,7 +6456,9 @@ func NewProjectBranchLogSource(s string) (ProjectBranchLogSource, error) {
 type ProjectBranchLogsInvalidQuery struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
-	// Reason Machine-readable reason why the request was rejected:
+	// Reason Machine-readable reason shared by the query and field-values endpoints.
+	// `invalid_cursor`, `invalid_logql`, `conflicting_filters`, and
+	// `response_too_large` apply only to the query endpoint.
 	// - `time_range_too_large`: the requested window spans more than seven days.
 	// - `invalid_time_range`: `end_time` is not after `start_time`.
 	// - `conflicting_time_range`: both `since` and `start_time` were supplied.
@@ -6451,10 +6466,15 @@ type ProjectBranchLogsInvalidQuery struct {
 	// different query.
 	// - `unknown_field`: the requested `field_name` is not one of the fields the log fields
 	// endpoint reports for this branch.
-	// - `invalid_logql`: the supplied `logql` expression does not parse, or uses a
-	// construct this endpoint does not accept.
+	// - `invalid_logql`: the effective log query is malformed, uses an unsupported
+	// construct, or exceeds 16,384 bytes after structured filters are compiled,
+	// values are quoted, and source exclusions are applied. The size limit applies
+	// to both raw `logql` and structured requests, including `body_contains`.
 	// - `conflicting_filters`: `logql` was supplied alongside one or more structured
 	// filters. Use one or the other.
+	// - `response_too_large`: the first read used to construct the requested page
+	// exceeds a read budget. This applies to every page request, including a
+	// request with `cursor`. See the query response limits below.
 	Reason ProjectBranchLogsInvalidQueryReason `json:"reason"`
 }
 type ProjectBranchLogsNotAvailable struct {
@@ -6467,6 +6487,11 @@ type ProjectBranchLogsNotAvailable struct {
 	// has no logs to serve.
 	Reason ProjectBranchLogsNotAvailableReason `json:"reason"`
 }
+
+// ProjectBranchLogsQueryRequest The effective LogQL expression must fit within 16,384 bytes after
+// structured filters are compiled, values are quoted, and source exclusions
+// are applied. This applies to raw `logql` and all structured filters,
+// including `body_contains`; larger queries return `invalid_logql`.
 type ProjectBranchLogsQueryRequest struct {
 	// BodyContains Match records whose rendered `message` contains this case-sensitive
 	// substring.
@@ -6483,20 +6508,26 @@ type ProjectBranchLogsQueryRequest struct {
 	Cursor *string `json:"cursor,omitempty"`
 	// EndTime Exclusive end of the query window. Defaults to the current time.
 	EndTime *time.Time `json:"end_time,omitempty"`
-	// Limit Maximum number of log records to return per page.
+	// Limit Requested maximum number of log records per page. A complete
+	// timestamp group can cause a response to exceed this value, up to
+	// a maximum of 2,000 records.
 	Limit *uint16 `json:"limit,omitempty"`
 	// Logql Escape hatch for selections the structured filters cannot express: a
 	// raw LogQL expression, evaluated against this branch's log stream.
 	//
-	// Only stream selectors and line filters are accepted — no
-	// aggregations and no parser stages. Supplying this alongside any
-	// structured filter is rejected with `conflicting_filters` rather than
-	// silently ignoring one of them. `limit`, `sort_order`, and the time
-	// window still apply.
+	// Supported forms include one stream selector with `=`, `!=`, `=~`,
+	// and `!~` matchers, followed by optional line filters using `|=`,
+	// `!=`, `|~`, and `!~`. Matcher and filter values must be quoted strings.
+	// For example, `{service_name="postgres"} |= "ERROR"` selects matching
+	// log lines containing `ERROR`. Parser stages such as `| json` and
+	// `| logfmt`, aggregations, formatting stages such as `label_format`,
+	// `unwrap`, binary expressions, and multiple stream selectors are not
+	// supported. Unsupported expressions return `invalid_logql`.
 	//
-	// This field passes the underlying query language through to the
-	// caller, so unlike the rest of this contract it may change as that
-	// backend changes. Prefer the structured filters where they suffice.
+	// Supplying this alongside any structured filter is rejected with
+	// `conflicting_filters`. `limit`, `sort_order`, and the time window
+	// still apply. The supported query-language subset may evolve;
+	// prefer structured filters where they suffice.
 	Logql           *string                   `json:"logql,omitempty"`
 	MinimumSeverity *ProjectBranchLogSeverity `json:"minimum_severity,omitempty"`
 	// ScopeName Match the OpenTelemetry instrumentation scope name exactly.
@@ -6524,12 +6555,38 @@ type ProjectBranchLogsQueryRequest struct {
 	// silently matching nothing.
 	TraceID *string `json:"trace_id,omitempty"`
 }
+
+// ProjectBranchLogsQueryResponse A response contains at most 2,000 records. Each read used to construct
+// a page has a 10 MiB encoded-response limit and a 1 MiB aggregate limit
+// on serialized original attributes, including records fetched to determine
+// the page boundary and cursor.
+//
+// Every page request, including a request with `cursor`, starts by reading
+// records for that page. If this first read exceeds a budget, the request
+// returns HTTP 400 with `response_too_large`. If that read fits but a later
+// read to complete its timestamp group exceeds a budget, the request
+// returns HTTP 200 with the fitting records, `is_truncated=true`, and no
+// `next_cursor`. A group with more than 2,000 records, or one cut short by
+// a scan limit, can also produce this terminal truncated response. Without
+// a cursor, the same sequence cannot resume the remaining group or later
+// records in the requested window.
+//
+// A record whose original attributes exceed 1 MiB cannot be returned. Such
+// a record is not skipped, and valid attributes are not omitted or trimmed
+// to make it fit. Smaller page limits can reduce aggregate overflow, but
+// cannot make one oversized record or a whole over-budget timestamp group
+// fit. Smaller time windows cannot split identical timestamps. More
+// selective filters can help only when records have distinguishing fields.
 type ProjectBranchLogsQueryResponse struct {
-	// IsTruncated True when more records matched than were returned.
+	// IsTruncated True when more records may remain; a continuation request can be
+	// empty. This does not guarantee resumability: `next_cursor` can be
+	// absent when a timestamp group cannot fit within a read budget.
 	IsTruncated bool                     `json:"is_truncated"`
 	Logs        []ProjectBranchLogRecord `json:"logs"`
-	// NextCursor Pagination cursor to pass as `cursor` on the next request. Empty
-	// when the response is not truncated.
+	// NextCursor Pagination cursor to pass as `cursor` on the next request when safe
+	// continuation is possible. It can be absent even when `is_truncated`
+	// is true, including when a timestamp group exceeds a read budget.
+	// Without a cursor, that query cannot resume the remaining group.
 	NextCursor *string `json:"next_cursor,omitempty"`
 }
 type ProjectCreateRequest struct {
@@ -6908,8 +6965,10 @@ type ProjectSettingsData struct {
 	// Hipaa Enables HIPAA compliance mode for the project, including audit logging.
 	Hipaa             *bool              `json:"hipaa,omitempty"`
 	MaintenanceWindow *MaintenanceWindow `json:"maintenance_window,omitempty"`
-	PreloadLibraries  *PreloadLibraries  `json:"preload_libraries,omitempty"`
-	Quota             *ProjectQuota      `json:"quota,omitempty"`
+	// PostgresTelemetryEnabled Postgres telemetry preference for the project. Saving this preference in a project update restarts active computes, even when the value is unchanged.
+	PostgresTelemetryEnabled *bool             `json:"postgres_telemetry_enabled,omitempty"`
+	PreloadLibraries         *PreloadLibraries `json:"preload_libraries,omitempty"`
+	Quota                    *ProjectQuota     `json:"quota,omitempty"`
 }
 type ProjectTransferRequestResponse struct {
 	// CreatedAt The timestamp when the transfer request was created
@@ -7701,6 +7760,8 @@ type ListSharedProjectsRespObj struct {
 type UpdateProjectRespObj struct {
 	ProjectResponse
 	OperationsResponse
+	// FailedRestartEndpointIDs IDs of compute endpoints whose restarts could not be scheduled.
+	FailedRestartEndpointIDs []string `json:"failed_restart_endpoint_ids,omitzero"`
 }
 type GetProjectAdvisorSecurityIssuesMinSeverity struct {
 	v string
@@ -8440,6 +8501,13 @@ type EndpointUpdateRequestEndpoint struct {
 	// SuspendTimeoutSeconds Scale-to-zero idle timeout, in seconds, before the compute suspends. `0` uses the plan default; `-1` disables scale-to-zero (never suspends). Minimum is plan-dependent (Scale: 60); maximum 604800 (one week). Free cannot change it; Launch can only enable or disable; Scale can set any value.
 	SuspendTimeoutSeconds *SuspendTimeoutSeconds `json:"suspend_timeout_seconds,omitempty"`
 }
+
+// FunctionDeployRequestRuntime The function's runtime. Without it, a new function runs on
+// `nodejs24` and an existing one keeps its runtime; a function's
+// runtime never changes, so naming a different one is refused.
+// `python314` runs a Python ASGI app from a bundle the Neon CLI
+// builds. It is available only to accounts it is enabled for;
+// others get HTTP 403.
 type FunctionDeployRequestRuntime struct {
 	v string
 }
@@ -8462,12 +8530,14 @@ func (v FunctionDeployRequestRuntime) MarshalText() ([]byte, error) {
 }
 
 var (
-	FunctionDeployRequestRuntimeNodejs24 = FunctionDeployRequestRuntime{"nodejs24"}
+	FunctionDeployRequestRuntimeNodejs24  = FunctionDeployRequestRuntime{"nodejs24"}
+	FunctionDeployRequestRuntimePython314 = FunctionDeployRequestRuntime{"python314"}
 )
 
 func NewFunctionDeployRequestRuntime(s string) (FunctionDeployRequestRuntime, error) {
 	m := map[string]FunctionDeployRequestRuntime{
-		"nodejs24": FunctionDeployRequestRuntimeNodejs24,
+		"nodejs24":  FunctionDeployRequestRuntimeNodejs24,
+		"python314": FunctionDeployRequestRuntimePython314,
 	}
 	s = strings.TrimLeft(strings.TrimRight(s, "\""), "\"")
 	v, ok := m[s]
@@ -8773,7 +8843,9 @@ type ProjectEffectiveProjectPermission struct {
 	ProjectPermissionLevel
 }
 
-// ProjectBranchLogsInvalidQueryReason Machine-readable reason why the request was rejected:
+// ProjectBranchLogsInvalidQueryReason Machine-readable reason shared by the query and field-values endpoints.
+// `invalid_cursor`, `invalid_logql`, `conflicting_filters`, and
+// `response_too_large` apply only to the query endpoint.
 // - `time_range_too_large`: the requested window spans more than seven days.
 // - `invalid_time_range`: `end_time` is not after `start_time`.
 // - `conflicting_time_range`: both `since` and `start_time` were supplied.
@@ -8781,10 +8853,15 @@ type ProjectEffectiveProjectPermission struct {
 // different query.
 // - `unknown_field`: the requested `field_name` is not one of the fields the log fields
 // endpoint reports for this branch.
-// - `invalid_logql`: the supplied `logql` expression does not parse, or uses a
-// construct this endpoint does not accept.
+// - `invalid_logql`: the effective log query is malformed, uses an unsupported
+// construct, or exceeds 16,384 bytes after structured filters are compiled,
+// values are quoted, and source exclusions are applied. The size limit applies
+// to both raw `logql` and structured requests, including `body_contains`.
 // - `conflicting_filters`: `logql` was supplied alongside one or more structured
 // filters. Use one or the other.
+// - `response_too_large`: the first read used to construct the requested page
+// exceeds a read budget. This applies to every page request, including a
+// request with `cursor`. See the query response limits below.
 type ProjectBranchLogsInvalidQueryReason struct {
 	v string
 }
@@ -8814,6 +8891,7 @@ var (
 	ProjectBranchLogsInvalidQueryReasonUnknownField         = ProjectBranchLogsInvalidQueryReason{"unknown_field"}
 	ProjectBranchLogsInvalidQueryReasonInvalidLogql         = ProjectBranchLogsInvalidQueryReason{"invalid_logql"}
 	ProjectBranchLogsInvalidQueryReasonConflictingFilters   = ProjectBranchLogsInvalidQueryReason{"conflicting_filters"}
+	ProjectBranchLogsInvalidQueryReasonResponseTooLarge     = ProjectBranchLogsInvalidQueryReason{"response_too_large"}
 )
 
 func NewProjectBranchLogsInvalidQueryReason(s string) (ProjectBranchLogsInvalidQueryReason, error) {
@@ -8825,6 +8903,7 @@ func NewProjectBranchLogsInvalidQueryReason(s string) (ProjectBranchLogsInvalidQ
 		"unknown_field":          ProjectBranchLogsInvalidQueryReasonUnknownField,
 		"invalid_logql":          ProjectBranchLogsInvalidQueryReasonInvalidLogql,
 		"conflicting_filters":    ProjectBranchLogsInvalidQueryReasonConflictingFilters,
+		"response_too_large":     ProjectBranchLogsInvalidQueryReasonResponseTooLarge,
 	}
 	s = strings.TrimLeft(strings.TrimRight(s, "\""), "\"")
 	v, ok := m[s]
