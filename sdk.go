@@ -415,12 +415,13 @@ func (c Client) RevokeOrgApiKey(orgID string, keyID int64) (OrgApiKeyRevokeRespo
 	return v, nil
 }
 
-// GetOrganizationSpendingLimit Returns the organization's monthly spending notification threshold, in cents.
+// GetOrganizationSpendingLimit Returns the organization's monthly spending notification threshold, in cents, and spending limit status.
 // Neon emails organization admins when monthly charges reach 80% and 100% of the threshold.
-// The threshold is an alert only: it doesn't cap spending or suspend computes.
-// `spending_limit_cents: null` indicates that no threshold is set.
-// Available to organization members with read access on Launch and Scale plans only. Other plans return `422`.
-// See [Spending notifications](https://neon.com/docs/introduction/spending-notifications).
+// Service suspension follows the saved `spending_limit_enabled` setting.
+// `spending_limit_cents: null` indicates that no limit is currently set.
+// Available to organization members with read access on Launch V3 and Scale V3.
+// Other paid plans require the organization spending-limit rollout. Free plans and
+// paid plans outside their required rollout return `422`.
 func (c Client) GetOrganizationSpendingLimit(orgID string) (SpendingLimitResponse, error) {
 	var v SpendingLimitResponse
 	if err := c.requestHandler(c.baseURL+"/organizations/"+orgID+"/billing/spending_limit", "GET", nil, &v); err != nil {
@@ -429,11 +430,20 @@ func (c Client) GetOrganizationSpendingLimit(orgID string) (SpendingLimitRespons
 	return v, nil
 }
 
-// SetOrganizationSpendingLimit Sets a monthly spending notification threshold for the organization, in cents.
-// Neon emails organization admins when monthly charges reach 80% and 100% of the threshold.
-// The threshold is an alert only: computes keep running when it's reached.
-// To remove the threshold, send a DELETE request to this endpoint.
-// Available to organization admins on Launch and Scale plans only. Other plans return `422`.
+// SetOrganizationSpendingLimit Sets the monthly spending limit for the specified organization.
+// To remove a previously configured limit, send a DELETE request to this endpoint.
+// When a limit is configured, email notifications are sent at 80% and 100% of the limit.
+// New limits default to suspension when service suspension is available for the organization.
+// Set `spending_limit_enabled` to false to create a notification-only limit.
+// When `spending_limit_enabled` is true, reaching the observed current-invoice limit suspends eligible services.
+// Amount-only updates to existing limits preserve the current enforcement setting.
+// Configuration is saved even before current-invoice usage is available. An enabled limit
+// awaiting evaluation returns null usage and observation time, with status and enforcement_status
+// pending. An existing unexpired restriction continues to report reached until a valid decision
+// clears it or it expires; increases and disables can recover without a fresh observation.
+// Available to organization admins on Launch V3 and Scale V3. Other paid plans require
+// the organization spending-limit rollout. Free plans and paid plans outside their
+// required rollout return `422`.
 // See [Spending notifications](https://neon.com/docs/introduction/spending-notifications).
 func (c Client) SetOrganizationSpendingLimit(orgID string, cfg SpendingLimitUpdateRequest) (SpendingLimitResponse, error) {
 	var v SpendingLimitResponse
@@ -443,13 +453,30 @@ func (c Client) SetOrganizationSpendingLimit(orgID string, cfg SpendingLimitUpda
 	return v, nil
 }
 
-// DeleteOrganizationSpendingLimit Removes the organization's monthly spending notification threshold, which stops the spending notification emails.
-// Idempotent: removing an already-unset threshold still succeeds.
-// Available to organization admins on Launch and Scale plans only. Other plans return `422`.
+// DeleteOrganizationSpendingLimit Removes the configured monthly spending limit for the specified organization.
+// Idempotent — removing an already-unset limit still succeeds.
+// Available to organization admins on non-free plans, including during rollout rollback.
+// Free plans return `422`.
 func (c Client) DeleteOrganizationSpendingLimit(orgID string) (EmptyResponse, error) {
 	var v EmptyResponse
 	if err := c.requestHandler(c.baseURL+"/organizations/"+orgID+"/billing/spending_limit", "DELETE", nil, &v); err != nil {
 		return EmptyResponse{}, err
+	}
+	return v, nil
+}
+
+// DisableOrganizationSpendingLimit Disables service suspension without changing the spending notification threshold or emails.
+// This operation takes no request body and changes only `spending_limit_enabled` to false.
+// It preserves concurrent changes to the amount and does not recreate an unset or deleted limit.
+// Idempotent: disabling an already-disabled or unset limit succeeds.
+// No current-invoice observation is required, and recovery remains available when the
+// organization's enforcement feature is disabled. Spending notifications must be available.
+// A successful response acknowledges the configuration update; service recovery is asynchronous.
+// Available to organization admins on non-free plans. Other plans return `422`.
+func (c Client) DisableOrganizationSpendingLimit(orgID string) (SpendingLimitResponse, error) {
+	var v SpendingLimitResponse
+	if err := c.requestHandler(c.baseURL+"/organizations/"+orgID+"/billing/spending_limit/disable", "POST", nil, &v); err != nil {
+		return SpendingLimitResponse{}, err
 	}
 	return v, nil
 }
@@ -1940,11 +1967,13 @@ func (c Client) DeleteProjectBranchFunction(projectID string, branchID string, s
 }
 
 // CreateProjectBranchFunctionDeployment Creates a deployment for the function. Supply any subset of zip,
-// environment, config, and runtime; omitted fields inherit the
-// function's latest successful deployment. A deployment whose build
+// environment, config, runtime, and concurrency; omitted fields inherit
+// the function's latest successful deployment. A deployment whose build
 // failed is never inherited from, so resend its changes with the next
 // deployment. At least one field must be supplied. The first deployment
 // of a function must include zip. The newest deployment becomes active.
+// A deployment that changes only concurrency reuses the latest successful
+// deployment's bundle.
 //
 // Environment variables are classified per name as either a **secret**
 // (write-only; set through `environment`) or **config** (readable; set
@@ -2006,12 +2035,20 @@ func (c Client) CreateProjectBranchFunctionDeployment(projectID string, branchID
 	return v, nil
 }
 
-// ListProjectBranchLogFields Lists the low-cardinality log fields observed on this branch whose
-// distinct values can be discovered with the log field-values endpoint.
+// ListProjectBranchLogFields The `fields` array currently contains `service_name`, `severity_text`,
+// `scope_name`, and `entity_type`, matching the names returned by the
+// Console telemetry Loki route
+// `GET /telemetry/v1/projects/{project_id}/branches/{branch_id}/loki/api/v1/labels`.
+// Read `fields` in this response to discover names available for value
+// lookup; it does not list every stored log attribute.
 //
-// The set is computed per branch and grows as new fields are observed, so
-// treat it as data rather than a fixed list: discover a field here, then
-// pass it as `field_name` to the field-values endpoint.
+// For Loki's `status`/`data` response shape, use the telemetry route
+// `GET /telemetry/v1/projects/{project_id}/branches/{branch_id}/loki/api/v1/label/{name}/values`.
+// The API v2 field-values route returns `values` and `is_truncated`; Loki
+// returns `data` and may include `warnings` when results are capped. Neither
+// route has cursor pagination. API v2 returns `unknown_field` for an
+// unadvertised name; Loki returns an empty `data` list for an unsupported
+// label name.
 //
 // **Note**: This endpoint is currently in Private Beta.
 func (c Client) ListProjectBranchLogFields(projectID string, branchID string) (ProjectBranchLogFieldsResponse, error) {
@@ -2022,10 +2059,11 @@ func (c Client) ListProjectBranchLogFields(projectID string, branchID string) (P
 	return v, nil
 }
 
-// ListProjectBranchLogFieldValues Lists the distinct values observed for a low-cardinality log field in
-// the requested time range. Call the log fields endpoint first to learn
-// which `field_name` values this branch supports; a field that branch has
-// never emitted is rejected with `unknown_field`.
+// ListProjectBranchLogFieldValues Lists the distinct values observed for a low-cardinality stream label
+// in the requested time range. Read the `fields` array from the log fields
+// endpoint to discover names available for lookup. An unadvertised name is
+// rejected with `unknown_field`; an advertised label with no values in the
+// requested window returns an empty list.
 //
 // Give the window either as `since` or as an explicit `start_time`;
 // supplying both is rejected. If neither is given, the previous six hours
@@ -2086,12 +2124,31 @@ func (c Client) ListProjectBranchLogFieldValues(projectID string, branchID strin
 // at the current time when `end_time` is omitted — or as an explicit
 // `start_time`. Supplying both is rejected.
 //
-// A single response holds at most 1,000 records. When `is_truncated` is
-// `true`, pass the returned `next_cursor` back as `cursor` to fetch the
-// next page, repeating the time range and every filter unchanged.
+// A response can exceed the requested `limit` to keep a timestamp group
+// whole, up to a maximum of 2,000 records. When `next_cursor` is present,
+// pass it back as `cursor` to fetch the next page, repeating the time range
+// and every filter unchanged. A truncated response can have no
+// `next_cursor` when a timestamp group exceeds 2,000 records or a read
+// budget. That cursor sequence then cannot resume the remaining group or
+// later records. A smaller page or time window cannot split records at
+// the same timestamp.
 //
 // If no time range is supplied, the query covers the previous hour. The
 // maximum supported time range is seven days. `end_time` is exclusive.
+//
+// Use this operation when you want API v2's JSON `logs` records: it accepts
+// structured filters or a `logql` expression and provides `next_cursor`
+// when page continuation is safe. For example, a structured request body
+// can be `{"since":"15m","service_name":"postgres","limit":100}`.
+//
+// If your client expects Loki's `streams` envelope, use the Console
+// telemetry route
+// `GET /telemetry/v1/projects/{project_id}/branches/{branch_id}/loki/api/v1/query_range`
+// with a supported LogQL `query`, for example
+// `{service_name="postgres"} |= "ERROR"`, and a time window such as
+// `since=15m`. A row-capped result can include a `warnings` entry. This
+// route has no cursor field; the two surfaces have different request and
+// response contracts.
 //
 // **Note**: This endpoint is currently in Private Beta.
 func (c Client) QueryProjectBranchLogs(projectID string, branchID string, cfg ProjectBranchLogsQueryRequest) (ProjectBranchLogsQueryResponse, error) {
@@ -2207,6 +2264,30 @@ func (c Client) GetProjectBranchRole(projectID string, branchID string, roleName
 	var v RoleResponse
 	if err := c.requestHandler(c.baseURL+"/projects/"+projectID+"/branches/"+branchID+"/roles/"+roleName, "GET", nil, &v); err != nil {
 		return RoleResponse{}, err
+	}
+	return v, nil
+}
+
+// UpdateProjectBranchRole Switches an existing role between password and OIDC authentication without
+// changing its ownership or grants. Requires project write access.
+// Authentication switching must be enabled for the owning organization and
+// project cell; otherwise, this endpoint returns 404.
+// Switching to OIDC removes the password. Switching to password returns a new
+// password, not the old one. Wait for the returned operations to complete before reconnecting.
+// Only password-to-OIDC and OIDC-to-password transitions are supported; same-mode
+// requests, OAuth/no-login roles, and updates to existing OIDC configuration are rejected.
+// OIDC is available only for projects linked to an active Vercel Marketplace
+// installation. Console derives the issuer, signing-key endpoint, and audience;
+// callers cannot supply OIDC trust configuration.
+// Switching to an issuer already used by another OIDC role on the branch with
+// a different provider or audience is also rejected.
+// Vercel environment variables are not updated automatically. When switching
+// back to password authentication, securely store the new password and update
+// your application's credentials before reconnecting.
+func (c Client) UpdateProjectBranchRole(projectID string, branchID string, roleName string, xNeonIdempotencyKey *string, cfg RoleUpdateRequest) (RoleOperations, error) {
+	var v RoleOperations
+	if err := c.requestHandler(c.baseURL+"/projects/"+projectID+"/branches/"+branchID+"/roles/"+roleName, "PATCH", cfg, &v); err != nil {
+		return RoleOperations{}, err
 	}
 	return v, nil
 }
@@ -3262,10 +3343,9 @@ type BillingAccount struct {
 	PlanDetails *PlanDetails `json:"plan_details,omitempty"`
 	// QuotaResetAtLast Timestamp of the last quota reset. Set to the account creation time when the account is first created.
 	QuotaResetAtLast time.Time `json:"quota_reset_at_last"`
-	// SpendingLimitCents Monthly spending notification threshold in cents, on Launch and
-	// Scale plans. When set, Neon sends email notifications at 80% and
-	// 100% of this threshold; computes are not suspended. `null` means no
-	// threshold is configured.
+	// SpendingLimitCents Monthly spending limit in cents for non-free plans. When set,
+	// notifications are sent at 80% and 100% of this limit. `null`
+	// means no limit is configured. Service suspension follows the saved spending limit setting.
 	SpendingLimitCents *int64 `json:"spending_limit_cents,omitempty"`
 	// State State of the billing account. `UNKNOWN`: state is not determined. `active`: the account is active and in normal operation. `suspended`: the account has been suspended. `deactivated`: the account has been deactivated. `deleted`: the account has been deleted.
 	State            BillingAccountState     `json:"state"`
@@ -4299,7 +4379,7 @@ type DataAPISettings struct {
 	DbSchemas []string `json:"db_schemas,omitzero"`
 	// JwtCacheMaxLifetime Maximum lifetime of the Data API's JWT cache, in seconds.
 	JwtCacheMaxLifetime *int `json:"jwt_cache_max_lifetime,omitempty"`
-	// JwtRoleClaimKey JWT claim key to use for role extraction
+	// JwtRoleClaimKey JSON path to the JWT claim that holds the database role: `$` followed by `.name`, `["key"]` or `[n]` segments, such as `$.role` or `$.user.role`.
 	JwtRoleClaimKey *string `json:"jwt_role_claim_key,omitempty"`
 	// OpenapiMode OpenAPI specification mode (ignore-privileges, disabled)
 	OpenapiMode *string `json:"openapi_mode,omitempty"`
@@ -4534,6 +4614,17 @@ type EndpointsResponse struct {
 }
 type ErrorCode string
 type FunctionDeployRequest struct {
+	// Concurrency Maximum number of WebSocket connections one instance of the
+	// function holds at the same time. A WebSocket stays on the
+	// instance that accepted it until it closes, so this bounds how
+	// many sessions share one instance's CPU, memory and failures.
+	// HTTP requests do not count toward it; Neon sets HTTP
+	// concurrency per instance. If you omit it, Neon keeps the value
+	// you last set on a successful deployment, or applies its
+	// default. Supplying it is rejected with 400 where it is not
+	// available for your project, and so are values above the limit
+	// currently allowed for your project.
+	Concurrency *int32 `json:"concurrency,omitempty"`
 	// Config Optional JSON object (a string-to-string map) patching the
 	// deployment's CONFIG variables, with the same patch semantics as
 	// `environment`. Config values are encrypted at rest but ARE returned
@@ -4557,8 +4648,14 @@ type FunctionDeployRequest struct {
 	// `environment` union), never the values. Setting a value here for a
 	// name that is currently config moves it to the secret set. A name
 	// given in both `environment` and `config` is rejected (400).
-	Environment *string                       `json:"environment,omitempty"`
-	Runtime     *FunctionDeployRequestRuntime `json:"runtime,omitempty"`
+	Environment *string `json:"environment,omitempty"`
+	// Runtime The function's runtime. Without it, a new function runs on
+	// `nodejs24` and an existing one keeps its runtime; a function's
+	// runtime never changes, so naming a different one is refused.
+	// `python314` runs a Python ASGI app from a bundle the Neon CLI
+	// builds. It is available only to accounts it is enabled for;
+	// others get HTTP 403 with code `function_runtime_unavailable`.
+	Runtime *FunctionDeployRequestRuntime `json:"runtime,omitempty"`
 	// Zip Optional ZIP archive of the function source code. Omit to reuse the
 	// latest successful deployment's bundle (a config-only change).
 	// Required for the first deployment of a function.
@@ -5780,6 +5877,8 @@ type NeonFunction struct {
 	Slug string `json:"slug"`
 }
 type NeonFunctionDeployment struct {
+	// Concurrency The ceiling set for this deployment, the most WebSocket connections one instance holds at once. Absent means Neon's default applies.
+	Concurrency *int32 `json:"concurrency,omitempty"`
 	// Config The deployment's config variables, name to value. Omitted when
 	// there are none. Config values are encrypted at rest but are
 	// returned here. To change one, deploy it in `config`; to remove it,
@@ -6309,14 +6408,16 @@ type ProjectBranchLogFieldValuesResponse struct {
 	Values      []string `json:"values"`
 }
 type ProjectBranchLogFieldsResponse struct {
-	// Fields Log field names observed on this branch, each usable as `field_name`
-	// on the log field-values endpoint. Computed per branch rather than
-	// fixed by this specification, so clients should not assume a
-	// particular set.
+	// Fields The low-cardinality stream-label names currently returned for value
+	// discovery include `service_name`, `severity_text`, `scope_name`, and
+	// `entity_type`. Read this array to discover names available for value
+	// lookup; it does not enumerate every stored log attribute.
 	Fields []string `json:"fields"`
 }
 type ProjectBranchLogRecord struct {
-	// Attributes Customer-defined OpenTelemetry log and resource attributes.
+	// Attributes Original OpenTelemetry log and resource attributes when available
+	// from the backend, preserving their keys and JSON types. Empty when
+	// no attributes are available.
 	Attributes map[string]any `json:"attributes"`
 	// EntityID The Neon identifier of the service instance that emitted the record.
 	EntityID *string `json:"entity_id,omitempty"`
@@ -6331,7 +6432,7 @@ type ProjectBranchLogRecord struct {
 	ScopeName *string `json:"scope_name,omitempty"`
 	// ServiceName The OpenTelemetry `service.name` resource attribute.
 	ServiceName *string `json:"service_name,omitempty"`
-	// SeverityNumber The numeric OpenTelemetry severity.
+	// SeverityNumber The numeric OpenTelemetry severity, when valid and available from the backend.
 	SeverityNumber *uint8 `json:"severity_number,omitempty"`
 	// SeverityText The original OpenTelemetry severity text.
 	SeverityText *string                 `json:"severity_text,omitempty"`
@@ -6443,18 +6544,25 @@ func NewProjectBranchLogSource(s string) (ProjectBranchLogSource, error) {
 type ProjectBranchLogsInvalidQuery struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
-	// Reason Machine-readable reason why the request was rejected:
+	// Reason Machine-readable reason shared by the query and field-values endpoints.
+	// `invalid_cursor`, `invalid_logql`, `conflicting_filters`, and
+	// `response_too_large` apply only to the query endpoint.
 	// - `time_range_too_large`: the requested window spans more than seven days.
 	// - `invalid_time_range`: `end_time` is not after `start_time`.
 	// - `conflicting_time_range`: both `since` and `start_time` were supplied.
 	// - `invalid_cursor`: the supplied `cursor` is malformed, expired, or was issued for a
 	// different query.
-	// - `unknown_field`: the requested `field_name` is not one of the fields the log fields
-	// endpoint reports for this branch.
-	// - `invalid_logql`: the supplied `logql` expression does not parse, or uses a
-	// construct this endpoint does not accept.
+	// - `unknown_field`: the requested `field_name` is not one of the names the log fields
+	// endpoint returns.
+	// - `invalid_logql`: the effective log query is malformed, uses an unsupported
+	// construct, or exceeds 16,384 bytes after structured filters are compiled,
+	// values are quoted, and source exclusions are applied. The size limit applies
+	// to both raw `logql` and structured requests, including `body_contains`.
 	// - `conflicting_filters`: `logql` was supplied alongside one or more structured
 	// filters. Use one or the other.
+	// - `response_too_large`: the first read used to construct the requested page
+	// exceeds a read budget. This applies to every page request, including a
+	// request with `cursor`. See the query response limits below.
 	Reason ProjectBranchLogsInvalidQueryReason `json:"reason"`
 }
 type ProjectBranchLogsNotAvailable struct {
@@ -6467,6 +6575,11 @@ type ProjectBranchLogsNotAvailable struct {
 	// has no logs to serve.
 	Reason ProjectBranchLogsNotAvailableReason `json:"reason"`
 }
+
+// ProjectBranchLogsQueryRequest The effective LogQL expression must fit within 16,384 bytes after
+// structured filters are compiled, values are quoted, and source exclusions
+// are applied. This applies to raw `logql` and all structured filters,
+// including `body_contains`; larger queries return `invalid_logql`.
 type ProjectBranchLogsQueryRequest struct {
 	// BodyContains Match records whose rendered `message` contains this case-sensitive
 	// substring.
@@ -6483,20 +6596,26 @@ type ProjectBranchLogsQueryRequest struct {
 	Cursor *string `json:"cursor,omitempty"`
 	// EndTime Exclusive end of the query window. Defaults to the current time.
 	EndTime *time.Time `json:"end_time,omitempty"`
-	// Limit Maximum number of log records to return per page.
+	// Limit Requested maximum number of log records per page. A complete
+	// timestamp group can cause a response to exceed this value, up to
+	// a maximum of 2,000 records.
 	Limit *uint16 `json:"limit,omitempty"`
 	// Logql Escape hatch for selections the structured filters cannot express: a
 	// raw LogQL expression, evaluated against this branch's log stream.
 	//
-	// Only stream selectors and line filters are accepted — no
-	// aggregations and no parser stages. Supplying this alongside any
-	// structured filter is rejected with `conflicting_filters` rather than
-	// silently ignoring one of them. `limit`, `sort_order`, and the time
-	// window still apply.
+	// Supported forms include one stream selector with `=`, `!=`, `=~`,
+	// and `!~` matchers, followed by optional line filters using `|=`,
+	// `!=`, `|~`, and `!~`. Matcher and filter values must be quoted strings.
+	// For example, `{service_name="postgres"} |= "ERROR"` selects matching
+	// log lines containing `ERROR`. Parser stages such as `| json` and
+	// `| logfmt`, aggregations, formatting stages such as `label_format`,
+	// `unwrap`, binary expressions, and multiple stream selectors are not
+	// supported. Unsupported expressions return `invalid_logql`.
 	//
-	// This field passes the underlying query language through to the
-	// caller, so unlike the rest of this contract it may change as that
-	// backend changes. Prefer the structured filters where they suffice.
+	// Supplying this alongside any structured filter is rejected with
+	// `conflicting_filters`. `limit`, `sort_order`, and the time window
+	// still apply. The supported query-language subset may evolve;
+	// prefer structured filters where they suffice.
 	Logql           *string                   `json:"logql,omitempty"`
 	MinimumSeverity *ProjectBranchLogSeverity `json:"minimum_severity,omitempty"`
 	// ScopeName Match the OpenTelemetry instrumentation scope name exactly.
@@ -6524,12 +6643,38 @@ type ProjectBranchLogsQueryRequest struct {
 	// silently matching nothing.
 	TraceID *string `json:"trace_id,omitempty"`
 }
+
+// ProjectBranchLogsQueryResponse A response contains at most 2,000 records. Each read used to construct
+// a page has a 10 MiB encoded-response limit and a 1 MiB aggregate limit
+// on serialized original attributes, including records fetched to determine
+// the page boundary and cursor.
+//
+// Every page request, including a request with `cursor`, starts by reading
+// records for that page. If this first read exceeds a budget, the request
+// returns HTTP 400 with `response_too_large`. If that read fits but a later
+// read to complete its timestamp group exceeds a budget, the request
+// returns HTTP 200 with the fitting records, `is_truncated=true`, and no
+// `next_cursor`. A group with more than 2,000 records, or one cut short by
+// a scan limit, can also produce this terminal truncated response. Without
+// a cursor, the same sequence cannot resume the remaining group or later
+// records in the requested window.
+//
+// A record whose original attributes exceed 1 MiB cannot be returned. Such
+// a record is not skipped, and valid attributes are not omitted or trimmed
+// to make it fit. Smaller page limits can reduce aggregate overflow, but
+// cannot make one oversized record or a whole over-budget timestamp group
+// fit. Smaller time windows cannot split identical timestamps. More
+// selective filters can help only when records have distinguishing fields.
 type ProjectBranchLogsQueryResponse struct {
-	// IsTruncated True when more records matched than were returned.
+	// IsTruncated True when more records may remain; a continuation request can be
+	// empty. This does not guarantee resumability: `next_cursor` can be
+	// absent when a timestamp group cannot fit within a read budget.
 	IsTruncated bool                     `json:"is_truncated"`
 	Logs        []ProjectBranchLogRecord `json:"logs"`
-	// NextCursor Pagination cursor to pass as `cursor` on the next request. Empty
-	// when the response is not truncated.
+	// NextCursor Pagination cursor to pass as `cursor` on the next request when safe
+	// continuation is possible. It can be absent even when `is_truncated`
+	// is true, including when a timestamp group exceeds a read budget.
+	// Without a cursor, that query cannot resume the remaining group.
 	NextCursor *string `json:"next_cursor,omitempty"`
 }
 type ProjectCreateRequest struct {
@@ -6908,8 +7053,10 @@ type ProjectSettingsData struct {
 	// Hipaa Enables HIPAA compliance mode for the project, including audit logging.
 	Hipaa             *bool              `json:"hipaa,omitempty"`
 	MaintenanceWindow *MaintenanceWindow `json:"maintenance_window,omitempty"`
-	PreloadLibraries  *PreloadLibraries  `json:"preload_libraries,omitempty"`
-	Quota             *ProjectQuota      `json:"quota,omitempty"`
+	// PostgresTelemetryEnabled Postgres telemetry preference for the project. Saving this preference in a project update restarts active computes, even when the value is unchanged.
+	PostgresTelemetryEnabled *bool             `json:"postgres_telemetry_enabled,omitempty"`
+	PreloadLibraries         *PreloadLibraries `json:"preload_libraries,omitempty"`
+	Quota                    *ProjectQuota     `json:"quota,omitempty"`
 }
 type ProjectTransferRequestResponse struct {
 	// CreatedAt The timestamp when the transfer request was created
@@ -7006,10 +7153,17 @@ type Role struct {
 	// UpdatedAt A timestamp indicating when the role was last updated
 	UpdatedAt time.Time `json:"updated_at"`
 }
+type RoleAttributes struct {
+	Bypassrls  *bool `json:"bypassrls,omitempty"`
+	Createdb   *bool `json:"createdb,omitempty"`
+	Createrole *bool `json:"createrole,omitempty"`
+}
 type RoleCreateRequest struct {
-	// Role Properties of the role to create.
+	// Role Properties of the role to create. Omitted membership_roles defaults to
+	// ["neon_superuser"]. To set attributes, explicitly send membership_roles: [].
 	Role RoleCreateRequestRole `json:"role"`
 }
+type RoleMembershipRequest []RoleMembershipRequestItem
 type RoleOperations struct {
 	RoleResponse
 	OperationsResponse
@@ -7021,6 +7175,12 @@ type RolePasswordResponse struct {
 type RoleResponse struct {
 	// Role Role details for the requested database role. The `password` field is included in the response when a role is created or its password is reset, and is not returned in subsequent read requests. Store it securely at that time.
 	Role Role `json:"role"`
+}
+type RoleUpdateRequest struct {
+	// Role Properties of the role to update. Omitted attributes and membership_roles
+	// remain unchanged. Attributes can only be set without neon_superuser membership;
+	// send membership_roles: [] to remove that membership in the same request.
+	Role RoleUpdateRequestRole `json:"role"`
 }
 type RolesResponse struct {
 	// Roles Roles belonging to the branch. Each role includes fields such as `branch_id`, `name`, `protected`, `created_at`, and `updated_at`.
@@ -7171,20 +7331,131 @@ type SnapshotUpdateRequest struct {
 	// Snapshot Fields to update on the snapshot. Updatable fields include `name` and `expires_at`.
 	Snapshot SnapshotUpdateRequestSnapshot `json:"snapshot"`
 }
+
+// SpendingLimitEnforcementStatus off means suspension is disabled and no recovery acknowledgement is pending; pending means evaluation or target acknowledgement is outstanding, including recovery; applied means every known target acknowledged the current enabled decision. It does not confirm that every workload finished stopping.
+type SpendingLimitEnforcementStatus struct {
+	v string
+}
+
+func (v SpendingLimitEnforcementStatus) String() string {
+	return v.v
+}
+
+func (v *SpendingLimitEnforcementStatus) UnmarshalText(data []byte) error {
+	o, err := NewSpendingLimitEnforcementStatus(string(data))
+	if err != nil {
+		return err
+	}
+	*v = o
+	return nil
+}
+
+func (v SpendingLimitEnforcementStatus) MarshalText() ([]byte, error) {
+	return []byte(v.v), nil
+}
+
+var (
+	SpendingLimitEnforcementStatusOff     = SpendingLimitEnforcementStatus{"off"}
+	SpendingLimitEnforcementStatusPending = SpendingLimitEnforcementStatus{"pending"}
+	SpendingLimitEnforcementStatusApplied = SpendingLimitEnforcementStatus{"applied"}
+)
+
+func NewSpendingLimitEnforcementStatus(s string) (SpendingLimitEnforcementStatus, error) {
+	m := map[string]SpendingLimitEnforcementStatus{
+		"off":     SpendingLimitEnforcementStatusOff,
+		"pending": SpendingLimitEnforcementStatusPending,
+		"applied": SpendingLimitEnforcementStatusApplied,
+	}
+	s = strings.TrimLeft(strings.TrimRight(s, "\""), "\"")
+	v, ok := m[s]
+	if !ok {
+		return SpendingLimitEnforcementStatus{}, fmt.Errorf("unknown value: %v", s)
+	}
+	return v, nil
+}
+
 type SpendingLimitResponse struct {
+	// CurrentUsageCents Latest observed cost of the current open invoice; null when unavailable.
+	CurrentUsageCents *int64                          `json:"current_usage_cents,omitempty"`
+	EnforcementStatus *SpendingLimitEnforcementStatus `json:"enforcement_status,omitempty"`
+	// InvoicePeriodID The current invoice's consumption-period identifier.
+	InvoicePeriodID *string `json:"invoice_period_id,omitempty"`
+	// MonitoringDelay Expected usage detection delay, currently 1-2 hours.
+	MonitoringDelay *string `json:"monitoring_delay,omitempty"`
+	// PeriodEndsAt Next UTC calendar-month boundary, when Console evaluates and explicitly clears or replaces the restriction.
+	PeriodEndsAt *time.Time `json:"period_ends_at,omitempty"`
 	// SpendingLimitCents Monthly spending notification threshold in cents. `null` indicates
 	// that no threshold is currently configured.
 	SpendingLimitCents int64 `json:"spending_limit_cents"`
+	// SpendingLimitEnabled Whether service suspension is enabled for the organization's spending limit.
+	SpendingLimitEnabled *bool                `json:"spending_limit_enabled,omitempty"`
+	Status               *SpendingLimitStatus `json:"status,omitempty"`
+	// UsageObservedAt When the current invoice cost was last successfully observed.
+	UsageObservedAt *time.Time `json:"usage_observed_at,omitempty"`
+	// Warning Explains when observed usage already reaches the proposed enforced limit.
+	Warning *string `json:"warning,omitempty"`
 }
+
+// SpendingLimitStatus off means suspension is disabled; pending awaits usable current-invoice usage. active means usage is below 80% of the limit, or a previous block can safely be released without fresh usage. approaching means usage is at least 80% and below the limit. reached means the observed limit was reached or an unexpired block is retained. Unavailable is a UI condition for failed or incomplete status reads, not a wire value. See the spending-limit runbook for recovery and state transitions.
+type SpendingLimitStatus struct {
+	v string
+}
+
+func (v SpendingLimitStatus) String() string {
+	return v.v
+}
+
+func (v *SpendingLimitStatus) UnmarshalText(data []byte) error {
+	o, err := NewSpendingLimitStatus(string(data))
+	if err != nil {
+		return err
+	}
+	*v = o
+	return nil
+}
+
+func (v SpendingLimitStatus) MarshalText() ([]byte, error) {
+	return []byte(v.v), nil
+}
+
+var (
+	SpendingLimitStatusOff         = SpendingLimitStatus{"off"}
+	SpendingLimitStatusPending     = SpendingLimitStatus{"pending"}
+	SpendingLimitStatusActive      = SpendingLimitStatus{"active"}
+	SpendingLimitStatusApproaching = SpendingLimitStatus{"approaching"}
+	SpendingLimitStatusReached     = SpendingLimitStatus{"reached"}
+)
+
+func NewSpendingLimitStatus(s string) (SpendingLimitStatus, error) {
+	m := map[string]SpendingLimitStatus{
+		"off":         SpendingLimitStatusOff,
+		"pending":     SpendingLimitStatusPending,
+		"active":      SpendingLimitStatusActive,
+		"approaching": SpendingLimitStatusApproaching,
+		"reached":     SpendingLimitStatusReached,
+	}
+	s = strings.TrimLeft(strings.TrimRight(s, "\""), "\"")
+	v, ok := m[s]
+	if !ok {
+		return SpendingLimitStatus{}, fmt.Errorf("unknown value: %v", s)
+	}
+	return v, nil
+}
+
 type SpendingLimitUpdateRequest struct {
-	// SpendingLimitCents Monthly spending notification threshold in cents. Must be positive.
-	// To remove a previously configured threshold, send a DELETE request
-	// to the spending_limit endpoint — `0` and `null` are rejected here.
-	// The threshold is alert-only: notifications are sent at 80% and 100%,
-	// but computes are not suspended. Setting a threshold below the
-	// period's already-accrued spend is permitted and triggers the
-	// over-limit notification on the next worker run.
+	// SpendingLimitCents Monthly spending limit in cents. Must be positive. To remove a
+	// previously configured limit, send a DELETE request to the
+	// spending_limit endpoint — `0` and `null` are rejected here.
+	// Notifications fire at 80% and 100%. New limits default to suspension
+	// when service suspension is available for the organization. Amount-only
+	// updates to existing limits preserve the current enforcement setting.
 	SpendingLimitCents int64 `json:"spending_limit_cents"`
+	// SpendingLimitEnabled Suspend eligible services when observed current-invoice usage reaches
+	// this amount. Omission defaults to true for new limits when service suspension
+	// is available, and preserves the saved setting for existing limits.
+	// False disables suspension while retaining spending notifications.
+	// Monitoring can lag usage by 1-2 hours and storage charges continue.
+	SpendingLimitEnabled *bool `json:"spending_limit_enabled,omitempty"`
 }
 type StandardEmailServer struct {
 	// Host Hostname of the email server.
@@ -7701,6 +7972,8 @@ type ListSharedProjectsRespObj struct {
 type UpdateProjectRespObj struct {
 	ProjectResponse
 	OperationsResponse
+	// FailedRestartEndpointIDs IDs of compute endpoints whose restarts could not be scheduled.
+	FailedRestartEndpointIDs []string `json:"failed_restart_endpoint_ids,omitzero"`
 }
 type GetProjectAdvisorSecurityIssuesMinSeverity struct {
 	v string
@@ -8440,6 +8713,13 @@ type EndpointUpdateRequestEndpoint struct {
 	// SuspendTimeoutSeconds Scale-to-zero idle timeout, in seconds, before the compute suspends. `0` uses the plan default; `-1` disables scale-to-zero (never suspends). Minimum is plan-dependent (Scale: 60); maximum 604800 (one week). Free cannot change it; Launch can only enable or disable; Scale can set any value.
 	SuspendTimeoutSeconds *SuspendTimeoutSeconds `json:"suspend_timeout_seconds,omitempty"`
 }
+
+// FunctionDeployRequestRuntime The function's runtime. Without it, a new function runs on
+// `nodejs24` and an existing one keeps its runtime; a function's
+// runtime never changes, so naming a different one is refused.
+// `python314` runs a Python ASGI app from a bundle the Neon CLI
+// builds. It is available only to accounts it is enabled for;
+// others get HTTP 403 with code `function_runtime_unavailable`.
 type FunctionDeployRequestRuntime struct {
 	v string
 }
@@ -8462,12 +8742,14 @@ func (v FunctionDeployRequestRuntime) MarshalText() ([]byte, error) {
 }
 
 var (
-	FunctionDeployRequestRuntimeNodejs24 = FunctionDeployRequestRuntime{"nodejs24"}
+	FunctionDeployRequestRuntimeNodejs24  = FunctionDeployRequestRuntime{"nodejs24"}
+	FunctionDeployRequestRuntimePython314 = FunctionDeployRequestRuntime{"python314"}
 )
 
 func NewFunctionDeployRequestRuntime(s string) (FunctionDeployRequestRuntime, error) {
 	m := map[string]FunctionDeployRequestRuntime{
-		"nodejs24": FunctionDeployRequestRuntimeNodejs24,
+		"nodejs24":  FunctionDeployRequestRuntimeNodejs24,
+		"python314": FunctionDeployRequestRuntimePython314,
 	}
 	s = strings.TrimLeft(strings.TrimRight(s, "\""), "\"")
 	v, ok := m[s]
@@ -8773,18 +9055,25 @@ type ProjectEffectiveProjectPermission struct {
 	ProjectPermissionLevel
 }
 
-// ProjectBranchLogsInvalidQueryReason Machine-readable reason why the request was rejected:
+// ProjectBranchLogsInvalidQueryReason Machine-readable reason shared by the query and field-values endpoints.
+// `invalid_cursor`, `invalid_logql`, `conflicting_filters`, and
+// `response_too_large` apply only to the query endpoint.
 // - `time_range_too_large`: the requested window spans more than seven days.
 // - `invalid_time_range`: `end_time` is not after `start_time`.
 // - `conflicting_time_range`: both `since` and `start_time` were supplied.
 // - `invalid_cursor`: the supplied `cursor` is malformed, expired, or was issued for a
 // different query.
-// - `unknown_field`: the requested `field_name` is not one of the fields the log fields
-// endpoint reports for this branch.
-// - `invalid_logql`: the supplied `logql` expression does not parse, or uses a
-// construct this endpoint does not accept.
+// - `unknown_field`: the requested `field_name` is not one of the names the log fields
+// endpoint returns.
+// - `invalid_logql`: the effective log query is malformed, uses an unsupported
+// construct, or exceeds 16,384 bytes after structured filters are compiled,
+// values are quoted, and source exclusions are applied. The size limit applies
+// to both raw `logql` and structured requests, including `body_contains`.
 // - `conflicting_filters`: `logql` was supplied alongside one or more structured
 // filters. Use one or the other.
+// - `response_too_large`: the first read used to construct the requested page
+// exceeds a read budget. This applies to every page request, including a
+// request with `cursor`. See the query response limits below.
 type ProjectBranchLogsInvalidQueryReason struct {
 	v string
 }
@@ -8814,6 +9103,7 @@ var (
 	ProjectBranchLogsInvalidQueryReasonUnknownField         = ProjectBranchLogsInvalidQueryReason{"unknown_field"}
 	ProjectBranchLogsInvalidQueryReasonInvalidLogql         = ProjectBranchLogsInvalidQueryReason{"invalid_logql"}
 	ProjectBranchLogsInvalidQueryReasonConflictingFilters   = ProjectBranchLogsInvalidQueryReason{"conflicting_filters"}
+	ProjectBranchLogsInvalidQueryReasonResponseTooLarge     = ProjectBranchLogsInvalidQueryReason{"response_too_large"}
 )
 
 func NewProjectBranchLogsInvalidQueryReason(s string) (ProjectBranchLogsInvalidQueryReason, error) {
@@ -8825,6 +9115,7 @@ func NewProjectBranchLogsInvalidQueryReason(s string) (ProjectBranchLogsInvalidQ
 		"unknown_field":          ProjectBranchLogsInvalidQueryReasonUnknownField,
 		"invalid_logql":          ProjectBranchLogsInvalidQueryReasonInvalidLogql,
 		"conflicting_filters":    ProjectBranchLogsInvalidQueryReasonConflictingFilters,
+		"response_too_large":     ProjectBranchLogsInvalidQueryReasonResponseTooLarge,
 	}
 	s = strings.TrimLeft(strings.TrimRight(s, "\""), "\"")
 	v, ok := m[s]
@@ -8980,12 +9271,57 @@ type ProjectsWithIntegrationResponseProjectsItem struct {
 	Integration string `json:"integration"`
 }
 
-// RoleCreateRequestRole Properties of the role to create.
+// RoleCreateRequestRole Properties of the role to create. Omitted membership_roles defaults to
+// ["neon_superuser"]. To set attributes, explicitly send membership_roles: [].
 type RoleCreateRequestRole struct {
 	// Name The role name. Cannot exceed 63 bytes in length.
 	Name string `json:"name"`
 	// NoLogin Whether to create a role that cannot login.
 	NoLogin *bool `json:"no_login,omitempty"`
+}
+type RoleMembershipRequestItem struct {
+	v string
+}
+
+func (v RoleMembershipRequestItem) String() string {
+	return v.v
+}
+
+func (v *RoleMembershipRequestItem) UnmarshalText(data []byte) error {
+	o, err := NewRoleMembershipRequestItem(string(data))
+	if err != nil {
+		return err
+	}
+	*v = o
+	return nil
+}
+
+func (v RoleMembershipRequestItem) MarshalText() ([]byte, error) {
+	return []byte(v.v), nil
+}
+
+var (
+	RoleMembershipRequestItemNeonSuperuser = RoleMembershipRequestItem{"neon_superuser"}
+)
+
+func NewRoleMembershipRequestItem(s string) (RoleMembershipRequestItem, error) {
+	m := map[string]RoleMembershipRequestItem{
+		"neon_superuser": RoleMembershipRequestItemNeonSuperuser,
+	}
+	s = strings.TrimLeft(strings.TrimRight(s, "\""), "\"")
+	v, ok := m[s]
+	if !ok {
+		return RoleMembershipRequestItem{}, fmt.Errorf("unknown value: %v", s)
+	}
+	return v, nil
+}
+
+// RoleUpdateRequestRole Properties of the role to update. Omitted attributes and membership_roles
+// remain unchanged. Attributes can only be set without neon_superuser membership;
+// send membership_roles: [] to remove that membership in the same request.
+type RoleUpdateRequestRole struct {
+	// Type Use oidc for token authentication or password for a new password.
+	Type *RoleUpdateRequestRoleType `json:"type,omitempty"`
 }
 
 // RotateCredentialResponsePrincipalType Always `user`: only customer-managed credentials are rotatable
@@ -9298,6 +9634,46 @@ type ProjectCreateRequestProjectBranch struct {
 	Name *string `json:"name,omitempty"`
 	// RoleName The role name. If not specified, the default role name, `{database_name}_owner`, will be used.
 	RoleName *string `json:"role_name,omitempty"`
+}
+
+// RoleUpdateRequestRoleType Use oidc for token authentication or password for a new password.
+type RoleUpdateRequestRoleType struct {
+	v string
+}
+
+func (v RoleUpdateRequestRoleType) String() string {
+	return v.v
+}
+
+func (v *RoleUpdateRequestRoleType) UnmarshalText(data []byte) error {
+	o, err := NewRoleUpdateRequestRoleType(string(data))
+	if err != nil {
+		return err
+	}
+	*v = o
+	return nil
+}
+
+func (v RoleUpdateRequestRoleType) MarshalText() ([]byte, error) {
+	return []byte(v.v), nil
+}
+
+var (
+	RoleUpdateRequestRoleTypePassword = RoleUpdateRequestRoleType{"password"}
+	RoleUpdateRequestRoleTypeOidc     = RoleUpdateRequestRoleType{"oidc"}
+)
+
+func NewRoleUpdateRequestRoleType(s string) (RoleUpdateRequestRoleType, error) {
+	m := map[string]RoleUpdateRequestRoleType{
+		"password": RoleUpdateRequestRoleTypePassword,
+		"oidc":     RoleUpdateRequestRoleTypeOidc,
+	}
+	s = strings.TrimLeft(strings.TrimRight(s, "\""), "\"")
+	v, ok := m[s]
+	if !ok {
+		return RoleUpdateRequestRoleType{}, fmt.Errorf("unknown value: %v", s)
+	}
+	return v, nil
 }
 
 // BranchSchemaJSONTablesItemConstraintsItemReferencedTable For foreign keys - the referenced table information
