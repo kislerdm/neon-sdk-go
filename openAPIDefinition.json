@@ -9534,7 +9534,7 @@
             ],
             "get": {
                 "summary": "List branch log fields",
-                "description": "The `fields` array currently contains `service_name`, `severity_text`,\n`scope_name`, and `entity_type`, matching the names returned by the\nConsole telemetry Loki route\n`GET /telemetry/v1/projects/{project_id}/branches/{branch_id}/loki/api/v1/labels`.\nRead `fields` in this response to discover names available for value\nlookup; it does not list every stored log attribute.\n\nFor Loki's `status`/`data` response shape, use the telemetry route\n`GET /telemetry/v1/projects/{project_id}/branches/{branch_id}/loki/api/v1/label/{name}/values`.\nThe API v2 field-values route returns `values` and `is_truncated`; Loki\nreturns `data` and may include `warnings` when results are capped. Neither\nroute has cursor pagination. API v2 returns `unknown_field` for an\nunadvertised name; Loki returns an empty `data` list for an unsupported\nlabel name.\n\n**Note**: This endpoint is currently in Private Beta.\n",
+                "description": "Read `fields` to discover names accepted for value lookup, such as\n`service_name` and `entity_type`; it does not list every stored attribute.\nDiscover Loki names separately with\n`GET /telemetry/v1/projects/{project_id}/branches/{branch_id}/loki/api/v1/labels`.\nIts sibling `/label/{name}/values` returns `status`/`data`, with optional\n`warnings` when capped; API v2 returns `values`/`is_truncated`. Neither\npaginates. API v2 rejects unadvertised names with `unknown_field`;\nLoki returns empty `data` for unsupported names.\n\n**Note**: This endpoint is currently in Private Beta.\n",
                 "tags": [
                     "Logs"
                 ],
@@ -9605,7 +9605,7 @@
             ],
             "get": {
                 "summary": "List branch log field values",
-                "description": "Lists the distinct values observed for a low-cardinality stream label\nin the requested time range. Read the `fields` array from the log fields\nendpoint to discover names available for lookup. An unadvertised name is\nrejected with `unknown_field`; an advertised label with no values in the\nrequested window returns an empty list.\n\nGive the window either as `since` or as an explicit `start_time`;\nsupplying both is rejected. If neither is given, the previous six hours\nare used. The maximum supported time range is seven days.\n\n**Note**: This endpoint is currently in Private Beta.\n",
+                "description": "Lists distinct values of a field advertised by the log fields endpoint\nin the requested window. Other names return `unknown_field`; an\nadvertised field with no values in the window returns an empty list.\n\nChoose `since` or `start_time`, never both. The default window is the\nprevious six hours; the maximum is seven days.\n\n**Note**: This endpoint is currently in Private Beta.\n",
                 "tags": [
                     "Logs"
                 ],
@@ -11902,7 +11902,19 @@
                     "mark_migration_prepared",
                     "update_catalog",
                     "epc_sync",
-                    "epc_endpoint_intent"
+                    "epc_endpoint_intent",
+                    "upgrade_pg_version_precheck",
+                    "upgrade_pg_version_fence",
+                    "upgrade_pg_version_prepare",
+                    "upgrade_pg_version_run",
+                    "upgrade_pg_version_delete_worker",
+                    "upgrade_pg_version_create_target",
+                    "upgrade_pg_version_validate_target",
+                    "upgrade_pg_version_cutover",
+                    "upgrade_pg_version_restore",
+                    "upgrade_pg_version_restart_compute",
+                    "upgrade_pg_version_rollback",
+                    "upgrade_pg_version_cleanup"
                 ]
             },
             "OperationStatus": {
@@ -18620,7 +18632,7 @@
                     "logql": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Escape hatch for selections the structured filters cannot express: a\nraw LogQL expression, evaluated against this branch's log stream.\n\nSupported forms include one stream selector with `=`, `!=`, `=~`,\nand `!~` matchers, followed by optional line filters using `|=`,\n`!=`, `|~`, and `!~`. Matcher and filter values must be quoted strings.\nFor example, `{service_name=\"postgres\"} |= \"ERROR\"` selects matching\nlog lines containing `ERROR`. Parser stages such as `| json` and\n`| logfmt`, aggregations, formatting stages such as `label_format`,\n`unwrap`, binary expressions, and multiple stream selectors are not\nsupported. Unsupported expressions return `invalid_logql`.\n\nSupplying this alongside any structured filter is rejected with\n`conflicting_filters`. `limit`, `sort_order`, and the time window\nstill apply. The supported query-language subset may evolve;\nprefer structured filters where they suffice.\n",
+                        "description": "LogQL over this branch's logs: one selector with `=`, `!=`, `=~`,\nor `!~` matchers, optional string metadata predicates (`| name=\"value\"`),\nand line filters (`|=`, `!=`, `|~`, `!~`). Quote matcher/filter values.\nMetadata uses normalized scalar attribute names, for example\n`{entity_type=\"pg_endpoint\"} | log_source=\"postgres\"`.\n\nParser/formatting stages (`json`, `logfmt`, `label_format`, `unwrap`),\naggregations, binary expressions and multiple selectors return\n`invalid_logql`. Combining LogQL with structured filters returns\n`conflicting_filters`; time, `limit`, and `sort_order` still apply.\nThe subset may evolve; prefer structured filters when sufficient.\n",
                         "example": "{entity_type=\"function\"} |~ \"(?i)timeout\""
                     }
                 }
