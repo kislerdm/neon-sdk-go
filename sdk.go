@@ -2035,20 +2035,14 @@ func (c Client) CreateProjectBranchFunctionDeployment(projectID string, branchID
 	return v, nil
 }
 
-// ListProjectBranchLogFields The `fields` array currently contains `service_name`, `severity_text`,
-// `scope_name`, and `entity_type`, matching the names returned by the
-// Console telemetry Loki route
+// ListProjectBranchLogFields Read `fields` to discover names accepted for value lookup, such as
+// `service_name` and `entity_type`; it does not list every stored attribute.
+// Discover Loki names separately with
 // `GET /telemetry/v1/projects/{project_id}/branches/{branch_id}/loki/api/v1/labels`.
-// Read `fields` in this response to discover names available for value
-// lookup; it does not list every stored log attribute.
-//
-// For Loki's `status`/`data` response shape, use the telemetry route
-// `GET /telemetry/v1/projects/{project_id}/branches/{branch_id}/loki/api/v1/label/{name}/values`.
-// The API v2 field-values route returns `values` and `is_truncated`; Loki
-// returns `data` and may include `warnings` when results are capped. Neither
-// route has cursor pagination. API v2 returns `unknown_field` for an
-// unadvertised name; Loki returns an empty `data` list for an unsupported
-// label name.
+// Its sibling `/label/{name}/values` returns `status`/`data`, with optional
+// `warnings` when capped; API v2 returns `values`/`is_truncated`. Neither
+// paginates. API v2 rejects unadvertised names with `unknown_field`;
+// Loki returns empty `data` for unsupported names.
 //
 // **Note**: This endpoint is currently in Private Beta.
 func (c Client) ListProjectBranchLogFields(projectID string, branchID string) (ProjectBranchLogFieldsResponse, error) {
@@ -2059,15 +2053,12 @@ func (c Client) ListProjectBranchLogFields(projectID string, branchID string) (P
 	return v, nil
 }
 
-// ListProjectBranchLogFieldValues Lists the distinct values observed for a low-cardinality stream label
-// in the requested time range. Read the `fields` array from the log fields
-// endpoint to discover names available for lookup. An unadvertised name is
-// rejected with `unknown_field`; an advertised label with no values in the
-// requested window returns an empty list.
+// ListProjectBranchLogFieldValues Lists distinct values of a field advertised by the log fields endpoint
+// in the requested window. Other names return `unknown_field`; an
+// advertised field with no values in the window returns an empty list.
 //
-// Give the window either as `since` or as an explicit `start_time`;
-// supplying both is rejected. If neither is given, the previous six hours
-// are used. The maximum supported time range is seven days.
+// Choose `since` or `start_time`, never both. The default window is the
+// previous six hours; the maximum is seven days.
 //
 // **Note**: This endpoint is currently in Private Beta.
 func (c Client) ListProjectBranchLogFieldValues(projectID string, branchID string, fieldName string, since *ProjectBranchLogDuration, startTime *time.Time, endTime *time.Time, source *ProjectBranchLogSource, limit *uint16) (ProjectBranchLogFieldValuesResponse, error) {
@@ -5974,84 +5965,108 @@ func (v OperationAction) MarshalText() ([]byte, error) {
 }
 
 var (
-	OperationActionCreateCompute                 = OperationAction{"create_compute"}
-	OperationActionCreateTimeline                = OperationAction{"create_timeline"}
-	OperationActionStartCompute                  = OperationAction{"start_compute"}
-	OperationActionSuspendCompute                = OperationAction{"suspend_compute"}
-	OperationActionApplyConfig                   = OperationAction{"apply_config"}
-	OperationActionCheckAvailability             = OperationAction{"check_availability"}
-	OperationActionDeleteTimeline                = OperationAction{"delete_timeline"}
-	OperationActionCreateBranch                  = OperationAction{"create_branch"}
-	OperationActionImportData                    = OperationAction{"import_data"}
-	OperationActionTenantIgnore                  = OperationAction{"tenant_ignore"}
-	OperationActionTenantAttach                  = OperationAction{"tenant_attach"}
-	OperationActionTenantDetach                  = OperationAction{"tenant_detach"}
-	OperationActionTenantDetachSafekeepers       = OperationAction{"tenant_detach_safekeepers"}
-	OperationActionTenantAttachSafekeepers       = OperationAction{"tenant_attach_safekeepers"}
-	OperationActionTenantReattach                = OperationAction{"tenant_reattach"}
-	OperationActionReplaceSafekeeper             = OperationAction{"replace_safekeeper"}
-	OperationActionDisableMaintenance            = OperationAction{"disable_maintenance"}
-	OperationActionApplyStorageConfig            = OperationAction{"apply_storage_config"}
-	OperationActionPrepareSecondaryPageserver    = OperationAction{"prepare_secondary_pageserver"}
-	OperationActionSwitchPageserver              = OperationAction{"switch_pageserver"}
-	OperationActionDetachParentBranch            = OperationAction{"detach_parent_branch"}
-	OperationActionTimelineArchive               = OperationAction{"timeline_archive"}
-	OperationActionTimelineUnarchive             = OperationAction{"timeline_unarchive"}
-	OperationActionStartReservedCompute          = OperationAction{"start_reserved_compute"}
-	OperationActionSyncDbsAndRolesFromCompute    = OperationAction{"sync_dbs_and_roles_from_compute"}
-	OperationActionApplySchemaFromBranch         = OperationAction{"apply_schema_from_branch"}
-	OperationActionTimelineMarkInvisible         = OperationAction{"timeline_mark_invisible"}
-	OperationActionTimelineUpdateProtectedConfig = OperationAction{"timeline_update_protected_config"}
-	OperationActionPrewarmReplica                = OperationAction{"prewarm_replica"}
-	OperationActionPromoteReplica                = OperationAction{"promote_replica"}
-	OperationActionSetStorageNonDirty            = OperationAction{"set_storage_non_dirty"}
-	OperationActionSwapBindingID                 = OperationAction{"swap_binding_id"}
-	OperationActionFinalizeMigration             = OperationAction{"finalize_migration"}
-	OperationActionMarkMigrationPrepared         = OperationAction{"mark_migration_prepared"}
-	OperationActionUpdateCatalog                 = OperationAction{"update_catalog"}
-	OperationActionEpcSync                       = OperationAction{"epc_sync"}
-	OperationActionEpcEndpointIntent             = OperationAction{"epc_endpoint_intent"}
+	OperationActionCreateCompute                  = OperationAction{"create_compute"}
+	OperationActionCreateTimeline                 = OperationAction{"create_timeline"}
+	OperationActionStartCompute                   = OperationAction{"start_compute"}
+	OperationActionSuspendCompute                 = OperationAction{"suspend_compute"}
+	OperationActionApplyConfig                    = OperationAction{"apply_config"}
+	OperationActionCheckAvailability              = OperationAction{"check_availability"}
+	OperationActionDeleteTimeline                 = OperationAction{"delete_timeline"}
+	OperationActionCreateBranch                   = OperationAction{"create_branch"}
+	OperationActionImportData                     = OperationAction{"import_data"}
+	OperationActionTenantIgnore                   = OperationAction{"tenant_ignore"}
+	OperationActionTenantAttach                   = OperationAction{"tenant_attach"}
+	OperationActionTenantDetach                   = OperationAction{"tenant_detach"}
+	OperationActionTenantDetachSafekeepers        = OperationAction{"tenant_detach_safekeepers"}
+	OperationActionTenantAttachSafekeepers        = OperationAction{"tenant_attach_safekeepers"}
+	OperationActionTenantReattach                 = OperationAction{"tenant_reattach"}
+	OperationActionReplaceSafekeeper              = OperationAction{"replace_safekeeper"}
+	OperationActionDisableMaintenance             = OperationAction{"disable_maintenance"}
+	OperationActionApplyStorageConfig             = OperationAction{"apply_storage_config"}
+	OperationActionPrepareSecondaryPageserver     = OperationAction{"prepare_secondary_pageserver"}
+	OperationActionSwitchPageserver               = OperationAction{"switch_pageserver"}
+	OperationActionDetachParentBranch             = OperationAction{"detach_parent_branch"}
+	OperationActionTimelineArchive                = OperationAction{"timeline_archive"}
+	OperationActionTimelineUnarchive              = OperationAction{"timeline_unarchive"}
+	OperationActionStartReservedCompute           = OperationAction{"start_reserved_compute"}
+	OperationActionSyncDbsAndRolesFromCompute     = OperationAction{"sync_dbs_and_roles_from_compute"}
+	OperationActionApplySchemaFromBranch          = OperationAction{"apply_schema_from_branch"}
+	OperationActionTimelineMarkInvisible          = OperationAction{"timeline_mark_invisible"}
+	OperationActionTimelineUpdateProtectedConfig  = OperationAction{"timeline_update_protected_config"}
+	OperationActionPrewarmReplica                 = OperationAction{"prewarm_replica"}
+	OperationActionPromoteReplica                 = OperationAction{"promote_replica"}
+	OperationActionSetStorageNonDirty             = OperationAction{"set_storage_non_dirty"}
+	OperationActionSwapBindingID                  = OperationAction{"swap_binding_id"}
+	OperationActionFinalizeMigration              = OperationAction{"finalize_migration"}
+	OperationActionMarkMigrationPrepared          = OperationAction{"mark_migration_prepared"}
+	OperationActionUpdateCatalog                  = OperationAction{"update_catalog"}
+	OperationActionEpcSync                        = OperationAction{"epc_sync"}
+	OperationActionEpcEndpointIntent              = OperationAction{"epc_endpoint_intent"}
+	OperationActionUpgradePgVersionPrecheck       = OperationAction{"upgrade_pg_version_precheck"}
+	OperationActionUpgradePgVersionFence          = OperationAction{"upgrade_pg_version_fence"}
+	OperationActionUpgradePgVersionPrepare        = OperationAction{"upgrade_pg_version_prepare"}
+	OperationActionUpgradePgVersionRun            = OperationAction{"upgrade_pg_version_run"}
+	OperationActionUpgradePgVersionDeleteWorker   = OperationAction{"upgrade_pg_version_delete_worker"}
+	OperationActionUpgradePgVersionCreateTarget   = OperationAction{"upgrade_pg_version_create_target"}
+	OperationActionUpgradePgVersionValidateTarget = OperationAction{"upgrade_pg_version_validate_target"}
+	OperationActionUpgradePgVersionCutover        = OperationAction{"upgrade_pg_version_cutover"}
+	OperationActionUpgradePgVersionRestore        = OperationAction{"upgrade_pg_version_restore"}
+	OperationActionUpgradePgVersionRestartCompute = OperationAction{"upgrade_pg_version_restart_compute"}
+	OperationActionUpgradePgVersionRollback       = OperationAction{"upgrade_pg_version_rollback"}
+	OperationActionUpgradePgVersionCleanup        = OperationAction{"upgrade_pg_version_cleanup"}
 )
 
 func NewOperationAction(s string) (OperationAction, error) {
 	m := map[string]OperationAction{
-		"create_compute":                   OperationActionCreateCompute,
-		"create_timeline":                  OperationActionCreateTimeline,
-		"start_compute":                    OperationActionStartCompute,
-		"suspend_compute":                  OperationActionSuspendCompute,
-		"apply_config":                     OperationActionApplyConfig,
-		"check_availability":               OperationActionCheckAvailability,
-		"delete_timeline":                  OperationActionDeleteTimeline,
-		"create_branch":                    OperationActionCreateBranch,
-		"import_data":                      OperationActionImportData,
-		"tenant_ignore":                    OperationActionTenantIgnore,
-		"tenant_attach":                    OperationActionTenantAttach,
-		"tenant_detach":                    OperationActionTenantDetach,
-		"tenant_detach_safekeepers":        OperationActionTenantDetachSafekeepers,
-		"tenant_attach_safekeepers":        OperationActionTenantAttachSafekeepers,
-		"tenant_reattach":                  OperationActionTenantReattach,
-		"replace_safekeeper":               OperationActionReplaceSafekeeper,
-		"disable_maintenance":              OperationActionDisableMaintenance,
-		"apply_storage_config":             OperationActionApplyStorageConfig,
-		"prepare_secondary_pageserver":     OperationActionPrepareSecondaryPageserver,
-		"switch_pageserver":                OperationActionSwitchPageserver,
-		"detach_parent_branch":             OperationActionDetachParentBranch,
-		"timeline_archive":                 OperationActionTimelineArchive,
-		"timeline_unarchive":               OperationActionTimelineUnarchive,
-		"start_reserved_compute":           OperationActionStartReservedCompute,
-		"sync_dbs_and_roles_from_compute":  OperationActionSyncDbsAndRolesFromCompute,
-		"apply_schema_from_branch":         OperationActionApplySchemaFromBranch,
-		"timeline_mark_invisible":          OperationActionTimelineMarkInvisible,
-		"timeline_update_protected_config": OperationActionTimelineUpdateProtectedConfig,
-		"prewarm_replica":                  OperationActionPrewarmReplica,
-		"promote_replica":                  OperationActionPromoteReplica,
-		"set_storage_non_dirty":            OperationActionSetStorageNonDirty,
-		"swap_binding_id":                  OperationActionSwapBindingID,
-		"finalize_migration":               OperationActionFinalizeMigration,
-		"mark_migration_prepared":          OperationActionMarkMigrationPrepared,
-		"update_catalog":                   OperationActionUpdateCatalog,
-		"epc_sync":                         OperationActionEpcSync,
-		"epc_endpoint_intent":              OperationActionEpcEndpointIntent,
+		"create_compute":                     OperationActionCreateCompute,
+		"create_timeline":                    OperationActionCreateTimeline,
+		"start_compute":                      OperationActionStartCompute,
+		"suspend_compute":                    OperationActionSuspendCompute,
+		"apply_config":                       OperationActionApplyConfig,
+		"check_availability":                 OperationActionCheckAvailability,
+		"delete_timeline":                    OperationActionDeleteTimeline,
+		"create_branch":                      OperationActionCreateBranch,
+		"import_data":                        OperationActionImportData,
+		"tenant_ignore":                      OperationActionTenantIgnore,
+		"tenant_attach":                      OperationActionTenantAttach,
+		"tenant_detach":                      OperationActionTenantDetach,
+		"tenant_detach_safekeepers":          OperationActionTenantDetachSafekeepers,
+		"tenant_attach_safekeepers":          OperationActionTenantAttachSafekeepers,
+		"tenant_reattach":                    OperationActionTenantReattach,
+		"replace_safekeeper":                 OperationActionReplaceSafekeeper,
+		"disable_maintenance":                OperationActionDisableMaintenance,
+		"apply_storage_config":               OperationActionApplyStorageConfig,
+		"prepare_secondary_pageserver":       OperationActionPrepareSecondaryPageserver,
+		"switch_pageserver":                  OperationActionSwitchPageserver,
+		"detach_parent_branch":               OperationActionDetachParentBranch,
+		"timeline_archive":                   OperationActionTimelineArchive,
+		"timeline_unarchive":                 OperationActionTimelineUnarchive,
+		"start_reserved_compute":             OperationActionStartReservedCompute,
+		"sync_dbs_and_roles_from_compute":    OperationActionSyncDbsAndRolesFromCompute,
+		"apply_schema_from_branch":           OperationActionApplySchemaFromBranch,
+		"timeline_mark_invisible":            OperationActionTimelineMarkInvisible,
+		"timeline_update_protected_config":   OperationActionTimelineUpdateProtectedConfig,
+		"prewarm_replica":                    OperationActionPrewarmReplica,
+		"promote_replica":                    OperationActionPromoteReplica,
+		"set_storage_non_dirty":              OperationActionSetStorageNonDirty,
+		"swap_binding_id":                    OperationActionSwapBindingID,
+		"finalize_migration":                 OperationActionFinalizeMigration,
+		"mark_migration_prepared":            OperationActionMarkMigrationPrepared,
+		"update_catalog":                     OperationActionUpdateCatalog,
+		"epc_sync":                           OperationActionEpcSync,
+		"epc_endpoint_intent":                OperationActionEpcEndpointIntent,
+		"upgrade_pg_version_precheck":        OperationActionUpgradePgVersionPrecheck,
+		"upgrade_pg_version_fence":           OperationActionUpgradePgVersionFence,
+		"upgrade_pg_version_prepare":         OperationActionUpgradePgVersionPrepare,
+		"upgrade_pg_version_run":             OperationActionUpgradePgVersionRun,
+		"upgrade_pg_version_delete_worker":   OperationActionUpgradePgVersionDeleteWorker,
+		"upgrade_pg_version_create_target":   OperationActionUpgradePgVersionCreateTarget,
+		"upgrade_pg_version_validate_target": OperationActionUpgradePgVersionValidateTarget,
+		"upgrade_pg_version_cutover":         OperationActionUpgradePgVersionCutover,
+		"upgrade_pg_version_restore":         OperationActionUpgradePgVersionRestore,
+		"upgrade_pg_version_restart_compute": OperationActionUpgradePgVersionRestartCompute,
+		"upgrade_pg_version_rollback":        OperationActionUpgradePgVersionRollback,
+		"upgrade_pg_version_cleanup":         OperationActionUpgradePgVersionCleanup,
 	}
 	s = strings.TrimLeft(strings.TrimRight(s, "\""), "\"")
 	v, ok := m[s]
@@ -6600,22 +6615,17 @@ type ProjectBranchLogsQueryRequest struct {
 	// timestamp group can cause a response to exceed this value, up to
 	// a maximum of 2,000 records.
 	Limit *uint16 `json:"limit,omitempty"`
-	// Logql Escape hatch for selections the structured filters cannot express: a
-	// raw LogQL expression, evaluated against this branch's log stream.
+	// Logql LogQL over this branch's logs: one selector with `=`, `!=`, `=~`,
+	// or `!~` matchers, optional string metadata predicates (`| name="value"`),
+	// and line filters (`|=`, `!=`, `|~`, `!~`). Quote matcher/filter values.
+	// Metadata uses normalized scalar attribute names, for example
+	// `{entity_type="pg_endpoint"} | log_source="postgres"`.
 	//
-	// Supported forms include one stream selector with `=`, `!=`, `=~`,
-	// and `!~` matchers, followed by optional line filters using `|=`,
-	// `!=`, `|~`, and `!~`. Matcher and filter values must be quoted strings.
-	// For example, `{service_name="postgres"} |= "ERROR"` selects matching
-	// log lines containing `ERROR`. Parser stages such as `| json` and
-	// `| logfmt`, aggregations, formatting stages such as `label_format`,
-	// `unwrap`, binary expressions, and multiple stream selectors are not
-	// supported. Unsupported expressions return `invalid_logql`.
-	//
-	// Supplying this alongside any structured filter is rejected with
-	// `conflicting_filters`. `limit`, `sort_order`, and the time window
-	// still apply. The supported query-language subset may evolve;
-	// prefer structured filters where they suffice.
+	// Parser/formatting stages (`json`, `logfmt`, `label_format`, `unwrap`),
+	// aggregations, binary expressions and multiple selectors return
+	// `invalid_logql`. Combining LogQL with structured filters returns
+	// `conflicting_filters`; time, `limit`, and `sort_order` still apply.
+	// The subset may evolve; prefer structured filters when sufficient.
 	Logql           *string                   `json:"logql,omitempty"`
 	MinimumSeverity *ProjectBranchLogSeverity `json:"minimum_severity,omitempty"`
 	// ScopeName Match the OpenTelemetry instrumentation scope name exactly.
