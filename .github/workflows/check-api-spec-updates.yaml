@@ -5,25 +5,35 @@ on:
     - cron: '0 0 * * *'
   workflow_dispatch:
 
+concurrency:
+  group: api-spec-release
+  cancel-in-progress: false
+
 jobs:
   main:
     permissions:
-      pull-requests: write
       contents: write
     runs-on: ubuntu-latest
     outputs:
-      isNew: ${{ steps.diff_sdk.outputs.isNew }}
-      prId: ${{ steps.pr.outputs.pull-request-number }}
+      release_tag: ${{ steps.tag.outputs.release_tag }}
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 1
+          fetch-depth: 0
+      - name: Validate release branch
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [[ "$REF" != "refs/heads/master" ]]; then
+            echo "Releases must run from refs/heads/master, got $REF" >&2
+            exit 1
+          fi
       - name: Pull new spec
         run: make fetch-specs
       - name: Diff spec files
         id: diff
         run: |
-          if [ $(diff openAPIDefinition_new.json openAPIDefinition.json | wc -l) -gt 0 ]; then
+          if ! cmp -s openAPIDefinition_new.json openAPIDefinition.json; then
             echo "isNew=true" >> $GITHUB_OUTPUT
           else
             echo "isNew=false" >> $GITHUB_OUTPUT
@@ -33,55 +43,158 @@ jobs:
         with:
           go-version-file: generator/go.mod
       - name: Generate SDK using new spec
-        id: diff_sdk
+        id: generate
         if: steps.diff.outputs.isNew == 'true'
         run: |
-          echo "isNew=false" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          sdk_dir="$(mktemp -d "$RUNNER_TEMP/generated-sdk.XXXXXX")"
+          echo "sdk_dir=$sdk_dir" >> "$GITHUB_OUTPUT"
+          make generate-sdk PATH_SPEC="$PWD/openAPIDefinition_new.json" PATH_SDK="$sdk_dir"
 
-          mkdir tmp
-          make generate-sdk PATH_SPEC=${PWD}/openAPIDefinition_new.json PATH_SDK=${PWD}/tmp
+          if [[ -z "$(find "$sdk_dir" -type f -print -quit)" ]]; then
+            echo "SDK generator produced no files" >&2
+            exit 1
+          fi
 
-          for obj in $(ls ${PWD}/tmp); do
-            echo check ${obj}
-            if [ $(diff ${obj} ${PWD}/tmp/${obj} | wc -l) -gt 0 ]; then
-              echo diff in SDK generated using new new spec, file ${obj}
-              echo "isNew=true" >> $GITHUB_OUTPUT
+          code_changed=false
+          while IFS= read -r -d '' generated_file; do
+            relative_path="${generated_file#"$sdk_dir/"}"
+            if [[ ! -f "$relative_path" ]] || ! cmp -s "$relative_path" "$generated_file"; then
+              code_changed=true
+              break
             fi
-          done
+          done < <(find "$sdk_dir" -type f -print0)
 
-      - name: MV new sdk to root
-        if: steps.diff_sdk.outputs.isNew == 'true'
-        run: mv openAPIDefinition_new.json openAPIDefinition.json && mv ${PWD}/tmp/* .
+          echo "code_changed=$code_changed" >> "$GITHUB_OUTPUT"
 
-      - name: Create Pull Request
-        if: steps.diff_sdk.outputs.isNew == 'true'
-        uses: peter-evans/create-pull-request@v8
-        id: pr
+      - name: Update specification and SDK
+        if: steps.diff.outputs.isNew == 'true'
+        env:
+          SDK_DIR: ${{ steps.generate.outputs.sdk_dir }}
+        run: |
+          set -euo pipefail
+          cp openAPIDefinition_new.json openAPIDefinition.json
+          cp -a "$SDK_DIR/." .
+
+      - name: Commit changes and create version tag
+        id: tag
+        if: steps.diff.outputs.isNew == 'true'
+        env:
+          CODE_CHANGED: ${{ steps.generate.outputs.code_changed }}
+        run: |
+          set -euo pipefail
+
+          latest_tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          if [[ ! "$latest_tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Latest release tag is not a stable SemVer version: $latest_tag" >&2
+            exit 1
+          fi
+          major="${BASH_REMATCH[1]}"
+          minor="${BASH_REMATCH[2]}"
+          patch="${BASH_REMATCH[3]}"
+
+          if [[ "$CODE_CHANGED" == "true" ]]; then
+            minor=$((minor + 1))
+            patch=0
+            changelog_note="- Updated the generated SDK to reflect the latest Neon API specification."
+          else
+            patch=$((patch + 1))
+            changelog_note="- Updated the Neon API specification; generated SDK code is unchanged."
+          fi
+          release_tag="v${major}.${minor}.${patch}"
+          release_date="$(date -u +%F)"
+
+          if grep -Fq "## [$release_tag] - " CHANGELOG.md; then
+            echo "CHANGELOG.md already contains $release_tag" >&2
+            exit 1
+          fi
+          section_line="$(awk '/^## \[/ { print NR; exit }' CHANGELOG.md)"
+          if [[ -z "$section_line" ]]; then
+            echo "Could not find a release section in CHANGELOG.md" >&2
+            exit 1
+          fi
+
+          notes_file="$(mktemp "$RUNNER_TEMP/release-notes.XXXXXX")"
+          changelog_file="$(mktemp "$RUNNER_TEMP/changelog.XXXXXX")"
+          printf '### Changed\n\n%s\n' "$changelog_note" > "$notes_file"
+          head -n "$((section_line - 1))" CHANGELOG.md > "$changelog_file"
+          printf '## [%s] - %s\n\n' "$release_tag" "$release_date" >> "$changelog_file"
+          cat "$notes_file" >> "$changelog_file"
+          printf '\n' >> "$changelog_file"
+          tail -n +"$section_line" CHANGELOG.md >> "$changelog_file"
+          mv "$changelog_file" CHANGELOG.md
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- CHANGELOG.md openAPIDefinition.json sdk.go go.mod
+          if git diff --cached --quiet; then
+            echo "No release changes to commit" >&2
+            exit 1
+          fi
+          git commit -m "chore: release $release_tag"
+          git tag "$release_tag"
+          git push --atomic origin HEAD:refs/heads/master "refs/tags/$release_tag"
+
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs:
+      - main
+    if: needs.main.outputs.release_tag != ''
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    outputs:
+      release_url: ${{ steps.release.outputs.release_url }}
+    steps:
+      - uses: actions/checkout@v7
         with:
-          add-paths: |
-            openAPIDefinition.json
-            sdk.go
-            go.mod
-          commit-message: |
-            feat: auto-updated API Spec
-          signoff: true
-          branch: feat/new-api-spec
-          branch-suffix: timestamp
-          delete-branch: true
-          assignees: kislerdm
-          title: New spec detected
-          body: |
-            ## What changed
-              New API spec added
-            ## Why do we need it
-              To reflect API spec changes
+          ref: ${{ needs.main.outputs.release_tag }}
+      - name: Publish GitHub release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.main.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          notes_file="$(mktemp "$RUNNER_TEMP/release-notes.XXXXXX")"
+          awk -v tag="$TAG" '
+            index($0, "## [" tag "] - ") == 1 { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+            END { if (!found) exit 1 }
+          ' CHANGELOG.md > "$notes_file" || {
+            echo "No changelog entry found for $TAG" >&2
+            exit 1
+          }
+          if ! grep -q '[^[:space:]]' "$notes_file"; then
+            echo "Changelog entry for $TAG is empty" >&2
+            exit 1
+          fi
+
+          if gh release view "$TAG" --json isDraft --jq .isDraft > "$RUNNER_TEMP/release-draft" 2>/dev/null; then
+            if [[ "$(cat "$RUNNER_TEMP/release-draft")" == "true" ]]; then
+              gh release edit "$TAG" \
+                --title "$TAG" \
+                --notes-file "$notes_file" \
+                --draft=false
+            fi
+          else
+            gh release create "$TAG" \
+              --verify-tag \
+              --title "$TAG" \
+              --notes-file "$notes_file"
+          fi
+          release_url="$(gh release view "$TAG" --json url --jq .url)"
+          echo "release_url=$release_url" >> "$GITHUB_OUTPUT"
 
   notify:
     runs-on: ubuntu-latest
     name: Notify
     needs:
       - main
-    if: needs.main.outputs.isNew == 'true'
+      - publish
+    if: needs.main.outputs.release_tag != ''
     steps:
       - name: Telegram
         uses: appleboy/telegram-action@master
@@ -89,20 +202,27 @@ jobs:
           to: ${{ secrets.TELEGRAM_TO }}
           token: ${{ secrets.TELEGRAM_TOKEN }}
           message: |
-            New SDK was generated based on the updated API spec.
-            PR: https://github.com/kislerdm/neon-sdk-go/pull/${{ needs.main.outputs.prId }}
+            New SDK release ${{ needs.main.outputs.release_tag }} was published.
+            Release: ${{ needs.publish.outputs.release_url }}
 
         continue-on-error: true
 
       - name: Ntfy
+        env:
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
         run: |
-          curl \
-            -H "Title: Neon API Spec Updated" \
-            -H "Authorization: Bearer tk_z83yoy47r8n3ztk3srj2kt4af86z7" \
+          set -euo pipefail
+          if [[ -z "$NTFY_TOKEN" ]]; then
+            echo "Missing repository secret NTFY_TOKEN" >&2
+            exit 1
+          fi
+          curl --fail-with-body --show-error \
+            -H "Title: Neon SDK Released" \
+            -H "Authorization: Bearer $NTFY_TOKEN" \
             -H "Email: admin@dkisler.com" \
             -H "Priority: urgent" \
             -H "Tags: warning" \
-            -H "Actions: view, Open Repo, https://github.com/kislerdm/neon-sdk-go; view, Open PR, https://github.com/kislerdm/neon-sdk-go/pull/${{ needs.main.outputs.prId }}" \
-              -d "New SDK was generated based on the updated API spec.
-            PR: https://github.com/kislerdm/neon-sdk-go/pull/${{ needs.main.outputs.prId }}" \
+            -H "Actions: view, Open Repo, https://github.com/kislerdm/neon-sdk-go; view, Open Release, ${{ needs.publish.outputs.release_url }}" \
+              -d "New SDK release ${{ needs.main.outputs.release_tag }} was published.
+            Release: ${{ needs.publish.outputs.release_url }}" \
               ntfy.sh/neon-api-spec-updated
